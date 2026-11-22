@@ -120,6 +120,7 @@ mu_release:
         .weak   rt_ctl_poll
 mu_amp_draw:
         jsr     mu_amp_ui
+        jsr     mf_ui                     | MULTI FOLDERS (234): the PLAYBACK page's E = SET, F blank
         lea     rt_ctl_poll,%a0           | MIDI ROUTING's controller link (225), weak
         cmpa.l  #0,%a0
         beq.s   1f
@@ -128,6 +129,27 @@ mu_amp_draw:
         link.w  %fp,#-152
         movem.l %d2-%d7/%a2-%a5,(%sp)
         jmp     (0x4004d950).l
+
+| MULTI (236): Detour 0x40004c70 (6 bytes: `mvs.b (%a5),%d1` `moveq #3,%d0` `and.l %d1,%d0`), the
+| per-frame DSP record writer (track d4; (a5) its trigger flags, cleared further on). A trigger sets
+| the record's retrigger bits (+0x3c bit 7, and 0x10 with a DSP position preset), and the DSP
+| restarts the track's stream: on a MULTI track that stream still carries the notes ringing on
+| in the extension voices, which jumped (2 samples) or got a decaying step at every new note -- the
+| clicks with overlapping notes (port, 20 Nov 2026). MULTI's stream is continuous, so its tracks
+| never signal a retrigger; the voices start in the ColdFire's own mix.
+        .global mu_dsp_retrig
+mu_dsp_retrig:
+        move.l  %d4,%d0
+        bsr.w   mu_is_track               | d0/d1/a0 scratch
+        tst.l   %d0
+        bne.s   1f
+        mvs.b   (%a5),%d1                 | displaced
+        moveq   #3,%d0
+        and.l   %d1,%d0
+        jmp     (0x40004c76).l
+1:      moveq   #0,%d1                    | MULTI: no DSP retrigger (Z set: the no-trigger path)
+        moveq   #0,%d0
+        jmp     (0x40004c76).l
 
 | Detour 0x4000cb9a (6 bytes: `move.l #0x80001658,%d3`), the frame builder just after its copy of the
 | tracks' parameter records (ping offset at 106(sp)): a MULTI track's record has no DSP envelope
@@ -306,6 +328,19 @@ mu_voice_trigger:
         tst.l   %d0
         beq.w   .pvt_done
 
+| MULTI (233): a new note is a handoff -- the next render's change of the primary's increment is
+| the new note's pitch, not modulation. The voices' ratios are rebased there against mu_ref, the
+| primary's last rendered increment (kept from the first of several triggers before a render).
+        lea     mu_handoff(%pc),%a2
+        tst.b   (%a2,%d2.l)
+        bne.s   1f
+        moveq   #1,%d0
+        move.b  %d0,(%a2,%d2.l)
+        lea     mu_prim_inc(%pc),%a2
+        move.l  (%a2,%d2.l*4),%d0
+        lea     mu_ref(%pc),%a2
+        move.l  %d0,(%a2,%d2.l*4)
+1:
         move.l  %d2,%d0
         move.l  #VOICE_SIZE,%d1
         mulu.l  %d1,%d0
@@ -323,9 +358,41 @@ mu_voice_trigger:
         bra.w   .pvt_done
 .pvt_active:
 
+| 240: the old primary moves to a FREE extension, else to one in its release, else the round-robin
+| slot (the oldest). Before, it always took the round-robin slot: a held chord's notes were cut by
+| a melody over them while other voices sat free (Zach, 21 Nov 2026).
+        move.l  %d3,-(%sp)
+        move.l  %d2,%d1
+        lsl.l   #3,%d1
+        sub.l   %d2,%d1                  | 7 t
+        move.l  #VOICE_SIZE,%d0
+        mulu.l  %d0,%d1
+        lea     mu_extra_voices(%pc),%a2
+        adda.l  %d1,%a2                  | the track's first extension
+        moveq   #0,%d0
+1:      tst.b   (%a2)
+        beq.s   .pvt_pick                | free
+        lea     VOICE_SIZE(%a2),%a2
+        addq.l  #1,%d0
+        cmpi.l  #EXTRA_PER_TRACK,%d0
+        bcs.s   1b
+        lea     mu_env_st,%a2            | envelope states t * 8 + 1 + e: 4 = release
+        move.l  %d2,%d1
+        lsl.l   #3,%d1
+        lea     1(%a2,%d1.l),%a2
+        moveq   #0,%d0
+        moveq   #4,%d3
+2:      cmp.b   (%a2,%d0.l),%d3
+        beq.s   .pvt_pick
+        addq.l  #1,%d0
+        cmpi.l  #EXTRA_PER_TRACK,%d0
+        bcs.s   2b
         lea     mu_next(%pc),%a1
         moveq   #0,%d0
-        move.b  (%a1,%d2.l),%d0          | extension slot 0..2
+        move.b  (%a1,%d2.l),%d0          | every voice held: the round-robin slot
+.pvt_pick:
+        move.l  (%sp)+,%d3
+        lea     mu_next(%pc),%a1
         move.l  %d2,%d1
         lsl.l   #3,%d1
         sub.l   %d2,%d1                  | track * 7
@@ -387,6 +454,17 @@ mu_voice_trigger:
         lea     (STATES).l,%a2
         move.l  36(%a2,%d0.l),%d0
 2:      lea     mu_extra_increment(%pc),%a2
+        move.l  %d0,(%a2,%d1.l*4)
+| MULTI (233): the voice's pitch as a ratio to the primary's increment at mu_ref (Q16).
+        lea     mu_ref(%pc),%a2
+        tst.l   (%a2,%d2.l*4)
+        bne.s   3f
+        move.l  %d0,(%a2,%d2.l*4)        | no render yet: this voice is the reference
+3:      move.l  %d1,-(%sp)
+        move.l  (%a2,%d2.l*4),%d1
+        bsr.w   mu_div16                 | d0 = A * 65536 / ref
+        move.l  (%sp)+,%d1
+        lea     mu_ext_ratio(%pc),%a2
         move.l  %d0,(%a2,%d1.l*4)
 
         move.l  %d1,%d0
@@ -469,8 +547,12 @@ mu_call:
         moveq   #48,%d1
         mulu.l  %d1,%d0
         lea     (LANES).l,%a0
-        tst.b   28(%a0,%d0.l)             | POLY is TSTR OFF only
-        bne.w   .reset_mono
+        clr.b   28(%a0,%d0.l)             | POLY is TSTR OFF only: forced here (239). A Part apply (project
+        move.l  %d2,%d0                   | load, Part reload, a MULTI preset) copies the Part's TSTR into
+        moveq   #72,%d1                   | the live lanes past mu_config_tstr, and 238 fell back to the
+        mulu.l  %d1,%d0                   | stock mono render on it: one voice, at full level, until a
+        lea     (0x80000834).l,%a0        | set load (Zach, 21 Nov 2026)
+        clr.b   (%a0,%d0.l)
         move.l  %d2,-(%sp)                | MULTI ADSR (222): ended voices stop, an owed release posts
         jsr     mu_env_pre
         addq.l  #4,%sp
@@ -516,6 +598,43 @@ mu_call:
         lea     (STATES).l,%a0
         move.l  36(%a0,%d0.l),%d7         | primary increment (octave applied)
 
+| MULTI (233): every extension plays at its ratio times the primary's LIVE increment, so pitch
+| modulation (LFO, PTCH knob) moves all voices. The ratios change only here, after a new note:
+| ratio *= ref / new primary's increment (ref: the old primary's last render), so they stay ratios
+| to whichever note is the primary.
+        lea     mu_handoff(%pc),%a0
+        tst.b   (%a0,%d2.l)
+        beq.s   .rb_done
+        clr.b   (%a0,%d2.l)
+        lea     mu_ref(%pc),%a0
+        move.l  (%a0,%d2.l*4),%d0
+        beq.s   .rb_done                  | no reference: the ratios stand
+        move.l  %d7,%d1
+        bsr.w   mu_div16                  | q = ref / primary, Q16
+        cmpi.l  #0x10000,%d0
+        beq.s   .rb_done                  | same pitch: nothing to rebase (keeps the fast path exact)
+        move.l  %d0,%d3                   | q
+        move.l  %d2,%d4
+        lsl.l   #3,%d4
+        sub.l   %d2,%d4                   | flat index of the track's first extension
+        movea.l %a2,%a1
+        moveq   #EXTRA_PER_TRACK-1,%d6
+.rb_loop:
+        tst.b   (%a1)
+        beq.s   .rb_next
+        lea     mu_ext_ratio(%pc),%a0
+        move.l  (%a0,%d4.l*4),%d0
+        move.l  %d3,%d1
+        bsr.w   mu_mul16
+        lea     mu_ext_ratio(%pc),%a0
+        move.l  %d0,(%a0,%d4.l*4)
+.rb_next:
+        lea     VOICE_SIZE(%a1),%a1
+        addq.l  #1,%d4
+        subq.l  #1,%d6
+        bpl.s   .rb_loop
+.rb_done:
+
 | The renderer does not resample: it fetches RAW source frames (d5 of them,
 | the count the caller derived from the primary's increment) and the DSP
 | resamples the whole track by that one increment.  So the primary renders
@@ -525,7 +644,9 @@ mu_call:
 | note's level no longer drops when another starts (208/209 scaled the mix
 | by the voice count: /2, /4, /8 -- Zach's unit, 15 Nov 2026). The mix
 | saturates instead of wrapping when the voices add past full scale.
-        moveq   #1,%d6
+| 238: -12 dB (a shift by 2): at -6 dB five loud notes summed past full scale and
+| clipped inside the track before AMP VOL (Zach, 21 Nov 2026: crackle at 5+ notes).
+        moveq   #2,%d6
 .gain_done:
         clr.l   mu_voice_selector
         movea.l 40(%a5),%a4
@@ -555,7 +676,7 @@ mu_call:
 .scale_env:
         move.l  %d7,-(%sp)
         move.l  %d0,%d7
-        lsr.l   #1,%d7                    | the gain with the -6 dB, Q16
+        lsr.l   #2,%d7                    | the gain with the -12 dB, Q16
         move.l  %d5,%d0
         lsl.l   #1,%d0
         subq.l  #1,%d0
@@ -611,7 +732,7 @@ mu_call:
         lea     -8(%sp),%sp
         movem.l %d2/%d7,(%sp)
         move.l  %d0,%d7
-        lsr.l   #1,%d7                    | the gain with the -6 dB, Q16
+        lsr.l   #2,%d7                    | the gain with the -12 dB, Q16
         move.l  %d5,%d0
         lsl.l   #1,%d0
         subq.l  #1,%d0
@@ -724,6 +845,11 @@ mu_call:
         bra.w   .re_out
 
 .re_active:
+| MULTI (233): r is the voice's ratio to the primary (mu_ext_ratio, rebased at each new note), so
+| the voice follows the primary's live increment. A voice with no ratio falls back to 209's.
+        lea     mu_ext_ratio(%pc),%a0
+        move.l  (%a0,%d4.l*4),%d6
+        bne.w   .re_ratio_done
 | r16 = inc_ext * 65536 / inc_primary, with 32-bit divides: both >> 8, then
 | the integer part and two 8-bit fraction digits.
         lea     mu_extra_increment(%pc),%a0
@@ -917,6 +1043,64 @@ mu_call:
 .re_out:
         movem.l (%sp),%d2-%d7/%a2-%a4
         lea     36(%sp),%sp
+        rts
+
+| MULTI (233). mu_div16: d0 = d0 * 65536 / d1 (both >> 8, then the integer part and two 8-bit
+| fraction digits, as .render_ext's); d1 >> 8 == 0 gives 1.0. Keeps every other register.
+mu_div16:
+        lea     -12(%sp),%sp
+        movem.l %d1-%d3,(%sp)
+        lsr.l   #8,%d0                    | a
+        lsr.l   #8,%d1                    | b
+        bne.s   1f
+        move.l  #0x10000,%d0
+        bra.s   2f
+1:      move.l  %d0,%d3
+        divu.l  %d1,%d3                   | q
+        move.l  %d3,%d2
+        swap    %d2
+        clr.w   %d2                       | q << 16
+        mulu.l  %d1,%d3
+        sub.l   %d3,%d0                   | rem
+        lsl.l   #8,%d0
+        move.l  %d0,%d3
+        divu.l  %d1,%d3
+        move.l  %d3,-(%sp)
+        lsl.l   #8,%d3
+        add.l   %d3,%d2
+        move.l  (%sp)+,%d3
+        mulu.l  %d1,%d3
+        sub.l   %d3,%d0
+        lsl.l   #8,%d0
+        divu.l  %d1,%d0
+        add.l   %d2,%d0
+2:      movem.l (%sp),%d1-%d3
+        lea     12(%sp),%sp
+        rts
+
+| mu_mul16: d0 = d0 * d1 >> 16, both Q16 ratios below 256.0, in 32-bit products:
+| R*qh + Rh*ql + (Rl*ql >> 16). Keeps every other register.
+mu_mul16:
+        lea     -12(%sp),%sp
+        movem.l %d1-%d3,(%sp)
+        move.l  %d1,%d2
+        clr.w   %d2
+        swap    %d2                       | qh
+        andi.l  #0xffff,%d1               | ql
+        move.l  %d0,%d3
+        mulu.l  %d2,%d3                   | R * qh
+        move.l  %d0,%d2
+        clr.w   %d2
+        swap    %d2                       | Rh
+        mulu.l  %d1,%d2                   | Rh * ql
+        add.l   %d2,%d3
+        andi.l  #0xffff,%d0               | Rl
+        mulu.l  %d1,%d0                   | Rl * ql (< 2^32)
+        clr.w   %d0
+        swap    %d0
+        add.l   %d3,%d0
+        movem.l (%sp),%d1-%d3
+        lea     12(%sp),%sp
         rts
 
 | Detour at 0x40007978. d0 contains the track number. Selector zero rebuilds
@@ -1526,7 +1710,31 @@ mu_release_key:
         move.b  %d1,(%a0,%d4.l)
         lea     mu_armed_shift(%pc),%a0
         move.b  %d2,(%a0,%d4.l)
-        move.l  %d4,%d0
+| 243: the note's PTCH lock carries the track's PTCH knob too (Part, PLAYBACK page 1, FLEX's block):
+| before, a note played its own pitch whatever PTCH read, and the knob only bent notes already
+| sounding (233) -- the value and the pitch disagreed (Zach, 21 Nov 2026).
+        movea.l (BANK_PTR).l,%a0
+        moveq   #0,%d1
+        move.b  (PART_INDEX).l,%d1
+        move.l  #PART_STRIDE,%d2
+        mulu.l  %d2,%d1
+        adda.l  %d1,%a0
+        move.l  %d4,%d1
+        moveq   #30,%d2
+        mulu.l  %d2,%d1
+        adda.l  %d1,%a0
+        adda.l  #0x8edb0,%a0              | PTCH: +0x8edaa + 30 t + 6 (FLEX)
+        moveq   #0,%d1
+        move.b  (%a0),%d1
+        subi.l  #64,%d1
+        add.l   %d1,%d3
+        bpl.s   1f
+        moveq   #0,%d3
+1:      moveq   #127,%d1
+        cmp.l   %d1,%d3
+        ble.s   2f
+        move.l  %d1,%d3
+2:      move.l  %d4,%d0
         lsl.l   #5,%d0
         lea     (LIVE_LOCKS).l,%a0
         move.b  %d3,(%a0,%d0.l)
@@ -1782,6 +1990,13 @@ mu_relpend:
         .balign 4
 mu_extra_increment:
         .zero   224                         | 56 saved Q26 increments
+mu_ext_ratio:
+        .zero   224                         | 56 ratios to the primary's increment, Q16 (233)
+mu_ref:
+        .zero   32                          | per track: the primary's increment the ratios refer to (233)
+mu_handoff:
+        .zero   8                           | per track: a new note since the last render (233)
+        .balign 4
 mu_ext_phase:
         .zero   224                         | 56 resampler phases, Q16 in [0,1)
 mu_ext_carry:
@@ -1809,6 +2024,87 @@ mu_slow:
 | objcopy omits trailing all-zero bytes. Keep all state inside the image.
 mu_runtime_end_marker:
         .long   0x504f4c59                  | "POLY"
+
+| MULTI (241): the bank loader (0x4008c3c6) sets every track's XVOL to 127 after reading the Part's
+| page-1 values: XVOL is not kept by stock. On a MULTI track that byte is REL (222), so a saved REL
+| came back 127 (Zach, 21 Nov 2026). Here a MULTI track keeps the file's value; fp = the Part.
+        .global mu_xvol_load
+mu_xvol_load:
+        moveq   #0,%d0
+        lea     293(%fp),%a0              | XVOL, track 0 (+0x11a + 11)
+1:      moveq   #POLY_TYPE,%d2
+        cmp.b   34(%fp,%d0.l),%d2         | the machine byte (+0x22 + t)
+        beq.s   2f
+        move.b  #127,(%a0)
+2:      addq.l  #1,%d0
+        lea     24(%a0),%a0
+        moveq   #8,%d2
+        cmp.l   %d0,%d2
+        bne.s   1b
+        jmp     (0x4008c3dc).l
+
+| And the Part check after a load (0x40002d1c: d5 the track, 100(sp) the Part, a0 the Part + 24 t)
+| sets an XVOL other than 127 to 127: a MULTI track keeps it (241).
+        .global mu_xvol_check
+mu_xvol_check:
+        mvs.b   293(%a0),%d0              | displaced
+        moveq   #127,%d1                  | displaced
+        cmp.l   %d0,%d1
+        beq.s   9f
+        move.l  %a1,-(%sp)
+        movea.l 104(%sp),%a1              | the Part (100(sp) before the push)
+        moveq   #POLY_TYPE,%d1
+        cmp.b   34(%a1,%d5.l),%d1
+        movea.l (%sp)+,%a1                | (flags kept)
+        beq.s   9f
+        jmp     (0x40002d26).l            | stock: 127, counted
+9:      jmp     (0x40002d2e).l
+
+
+| MULTI (243): the PLAYBACK pages' values live in FLEX's block of the Part (+0x8edaa + 30 t + 6 m,
+| m = 1), as the engine reads them (mu_config_type, 214). The UI's sites read the machine byte and
+| indexed m = 5 -- the next track's STATIC block (T8: T1's LFO page): a MULTI track's PTCH turned
+| one byte and played another (Zach, 21 Nov 2026). Each site here reads the byte as stock does and
+| answers FLEX for MULTI. Track copy (0x40026370), which copies the byte itself, is left stock.
+        .macro  MU_MACH name, an, dn, read, back
+        .global \name
+\name:
+        adda.l  #0x8eda2,%\an
+        \read   (%\an),%\dn
+        cmpi.b  #POLY_TYPE,%\dn
+        bne.s   1f
+        move.b  #1,%\dn
+1:      jmp     (\back).l
+        .endm
+        MU_MACH mu_mach_4003b546, a0, d2, move.b, 0x4003b54e
+        MU_MACH mu_mach_4003ecfc, a0, d1, mvs.b, 0x4003ed04
+        MU_MACH mu_mach_4003ef84, a0, d1, mvs.b, 0x4003ef8c
+        MU_MACH mu_mach_4005073a, a0, d1, mvs.b, 0x40050742
+        MU_MACH mu_mach_40050d08, a0, d1, mvs.b, 0x40050d10
+        MU_MACH mu_mach_400532b6, a0, d1, mvs.b, 0x400532be
+        MU_MACH mu_mach_40053886, a0, d1, mvs.b, 0x4005388e
+        MU_MACH mu_mach_40053f3e, a0, d1, mvs.b, 0x40053f46
+        MU_MACH mu_mach_40053f96, a0, d1, mvs.b, 0x40053f9e
+        MU_MACH mu_mach_4005405c, a4, d1, mvs.b, 0x40054064
+        MU_MACH mu_mach_4005483c, a0, d1, mvs.b, 0x40054844
+        MU_MACH mu_mach_40054894, a0, d1, mvs.b, 0x4005489c
+        MU_MACH mu_mach_40054962, a4, d1, mvs.b, 0x4005496a
+        MU_MACH mu_mach_40054d5c, a0, d4, move.b, 0x40054d64
+        MU_MACH mu_mach_40055096, a0, d6, move.b, 0x4005509e
+        MU_MACH mu_mach_4005a990, a0, d0, mvs.b, 0x4005a998
+        MU_MACH mu_mach_4005ba84, a0, d2, mvs.b, 0x4005ba8c
+        MU_MACH mu_mach_4005ccda, a0, d2, mvs.b, 0x4005cce2
+        MU_MACH mu_mach_4005cdd6, a0, d2, mvs.b, 0x4005cdde
+        MU_MACH mu_mach_4006fdda, a0, d1, mvs.b, 0x4006fde2
+        .global mu_mach_draw
+mu_mach_draw:                             | the page draw's value index (0x4004e4d6)
+        mvs.b   %d6,%d0
+        cmpi.l  #POLY_TYPE,%d0
+        bne.s   1f
+        moveq   #1,%d0
+1:      move.l  %d0,%d2
+        lsl.l   #3,%d2
+        jmp     (0x4004e4dc).l
 
 | MULTI (214): stock's lock restore at a trig (0x4000c458) and the step handler's PLAYBACK lock
 | defaults (0x4009d7fe, 0x4009d862) read the Part's PLAYBACK values at machine * 6: type 5 read the
@@ -2837,7 +3133,7 @@ mu_env_step:
 	tst.l %d3
 	jne .Lmu_184
 	lea mu_env_fast,%a0
-	move.l #13107,%d2
+	move.l #1638,%d2		| a key pressed again: its old copy fades over ~40 chunks (~15 ms), not 5 (~2 ms) -- 236
 	tst.b (%a0,%d1.l)
 	jne .Lmu_191
 	move.l %d4,%a0
@@ -2847,8 +3143,10 @@ mu_env_step:
 	moveq #1,%d2
 	swap %d2
 	and.l %d3,%d0
-	tst.l %d0
-	jeq .Lmu_191
+	move.l #125,%d6			| REL 0..127 reads as 2..127: 0 and 1 always clicked (Zach, 237)
+	mulu.l %d6,%d0
+	divu.l %d3,%d0
+	addq.l #2,%d0
 	muls.l %d0,%d0
 	move.l #8268,%d4
 	move.l #10000,%d6

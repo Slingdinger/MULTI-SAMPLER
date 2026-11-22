@@ -21,8 +21,8 @@ A multisampler for the Octatrack MKI/MKII (OS 1.40C), built as two
 | Step | Where | What |
 |---|---|---|
 | 1 | Your computer | Name each file with its note: `CHOIR A#2.wav`. The note must stand on its own: `CHOIR C3`, `CHOIR_C3`, `CHOIR-C#3` work; `CHOIRC3` doesn't. C3 = MIDI 48. |
-| 2 | Octatrack | Load the files into FLEX slots in a row (any order inside the run is fine, the names decide). |
-| 3 | Audio track, **FUNC + SRC** | Pick **MULTI**, YES. Press **RIGHT** for the `<<FLEX` slot list, pick any file of the set, YES. |
+| 2 | Card | Put the files in their own folder: `<Set>/AUDIO/MULTI/<set name>/`. |
+| 3 | Audio track, **FUNC + SRC** | Pick **MULTI**, YES. On the PLAYBACK page push **E**, pick the set, YES. (Or load the files into FLEX slots in a row yourself and pick any of them as the track's sample.) |
 | 4 | Same page | **LOOP** and **TSTR** off. |
 | 5 | MIDI track, **FUNC + SRC** | In NOTE SETUP's map, arrows to the audio track's row, **YES**. **D: MODE ALL** for one MULTI track. |
 | 6 | Play | The MIDI track's trigs, CHROMATIC keys, CHORDS, an external keyboard on the MIDI track's CHAN — or the audio track's own CHROMATIC keys. |
@@ -47,14 +47,15 @@ A multisampler for the Octatrack MKI/MKII (OS 1.40C), built as two
 
 ## How it plays
 
-- **Eight voices a track.** The stock voice plus seven more. A ninth note takes the oldest.
+- **Eight voices a track.** The stock voice plus seven more. A new note takes a free voice, else one
+  already releasing, else the oldest -- a melody doesn't cut a held chord.
 - **Each voice its own file.** The note picks the nearest-note slot among the run of slots around the
   track's sample that share its name, and plays it with a PTCH lock (at most ±12 semitones from that
   file).
 - **Cheap when every key is sampled.** A note with its own file plays at its own speed, so the voice
   is copied straight into the mix — no interpolation. Notes between files are resampled (POLY's
   linear interpolation).
-- **Mix:** every voice at -6 dB however many sound (a note keeps its level as others join); the
+- **Mix:** every voice at -12 dB however many sound (a note keeps its level as others join); the
   mix clips, never wraps, past full scale.
 - **Stacking:** route a MIDI track to two MULTI tracks with MODE **LINK** and it fills one track's eight
   voices, then the next: 16 voices, each track with its own AMP, FX and level (not yet tested with
@@ -64,6 +65,13 @@ A multisampler for the Octatrack MKI/MKII (OS 1.40C), built as two
 - **ADSR per note:** on a MULTI track the AMP page reads **ATK DEC SUS / VOL BAL REL**. A held key
   sustains, letting go releases that note alone, and a new note never restarts the others (see
   [multi/README.md](multi/README.md)).
+
+- **Sets and presets (the MULTI window):** keep each multisample in its own folder,
+  `AUDIO/MULTI/<set>/`. On a MULTI track's PLAYBACK page push knob **E**: a full-screen list of the
+  sets -- YES loads one into a row of FLEX slots, FUNC + YES clears its slots, RIGHT shows its presets.
+  A preset (`<set>/PRESETS/<name>.TXT`) is the track's five pages, their setup pages, FX types and LFO
+  design: YES loads it, FUNC + YES saves one. A preset named DEFAULT loads with its set. Details in
+  [multi/README.md](multi/README.md).
 
 Memory: the set loads once into FLEX RAM (85.5 MB a project, shared) however many voices or tracks
 play it.
@@ -95,6 +103,7 @@ to stop a route. A MIDI track needs a CHAN for its notes to play. Unrouted MIDI 
 | Path | What |
 |---|---|
 | `multi/multi.s` | The machine: POLY MACHINE's hooks with seven extension voices, the fast path, the mix; `mu.c` compiled and appended. |
+| `multi/mf.c`, `mf.s`, `mf_generate.py` | The MULTI window: sets, presets, loading (`mf.c` compiled into `mf.s` by `mf_generate.py`). |
 | `multi/mu.c` | The multisample: name parsing, the per-track note → slot / PTCH map (built outside the audio path), MIDI ROUTING's entry. |
 | `multi/manifest.py` | The octabam module declaration (hooks, pokes). |
 | `midi-routing/rt.c`, `rt.s` | The router, the NOTE SETUP map and keys; `rt.c` compiled into `rt.s`. |
@@ -126,6 +135,12 @@ FOLLOW. No Elektron code is in this repo: the build patches your own 1.40C.
 - **Legato** — every key let go and a new one pressed at the same moment (a CHORDS chord change)
   ended the new notes before they sounded: the last key's release was still waiting and was taken
   after them. A press now withdraws a release still waiting (OctaZach 218).
+- **ADSR, pitch modulation, clicks** (222-236) -- per-note envelopes; an LFO or the PTCH knob bends
+  every sounding voice; no click when a note starts over ringing ones.
+- **Sets and presets** (234-243) -- `AUDIO/MULTI` folders, the MULTI window, presets, DEFAULT.
+  Fixes: -12 dB a voice (five-note chords clipped); polyphony kept after a project / preset load;
+  held notes kept under a melody; REL kept through a save; the PLAYBACK knobs write the values the
+  track plays (they wrote the next track's STATIC values) and PTCH reaches new notes.
 
 ---
 

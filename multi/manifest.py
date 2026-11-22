@@ -10,7 +10,7 @@ Panel CHROMATIC keys, MIDI notes on the track's channel (72..96, AUDIO NOTE IN) 
 it. POLY's octave walk (FUNC + LEFT / RIGHT 0..2) is left out: SCALE QUANTIZER owns that site.
 """
 
-from remix.schema import Category, Detour, Kind, Linked, Module, Poke, Proof
+from remix.schema import Category, Detour, Kind, Linked, Module, Poke, Proof, SymbolRef
 
 H = bytes.fromhex
 U32 = lambda value: value.to_bytes(4, "big")
@@ -28,7 +28,8 @@ MODULE = Module(
     conflicts=(("POLY MACHINE", "the same machine type 5 and every POLY hook"),
                ("OCTA303", "the sixth machine-list row"),
                ("SYNTH MACHINE", "the MIDI chromatic note-on / note-off sites")),
-    linked=(Linked("multi", "modules/multi/multi.s", dram=True),),
+    linked=(Linked("multi", "modules/multi/multi.s", dram=True),
+            Linked("mf", "modules/multi/mf.s", cpu="5475", dram=True)),
     detours=(
         Detour(0x400041C4, H("4eba379a4fef0018"), "multi", "mu_call",
                "render and mix four states only for raw MULTI tracks", pad_to=8),
@@ -129,6 +130,54 @@ MODULE = Module(
                "the keyboard draw loop walks the POLY box list", pad_to=8),
         Detour(0x4004d948, H("4e56ff6848d73cfc"), "multi", "mu_amp_draw",
                "the main view's draw: on a MULTI track the AMP page reads ATK DEC SUS / VOL BAL REL (222)", pad_to=8),
+        Detour(0x4008C3C6, H("41ee01254280"), "multi", "mu_xvol_load",
+               "the bank loader keeps a MULTI track's XVOL (its REL) instead of setting 127 (241)"),
+        Detour(0x40002D1C, H("71280125727f"), "multi", "mu_xvol_check",
+               "the Part check after a load keeps a MULTI track's XVOL (its REL) (241)"),
+        Detour(0x4003b546, H("d1fc0008eda21410"), "multi", "mu_mach_4003b546",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x4003ecfc, H("d1fc0008eda27310"), "multi", "mu_mach_4003ecfc",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x4003ef84, H("d1fc0008eda27310"), "multi", "mu_mach_4003ef84",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x4005073a, H("d1fc0008eda27310"), "multi", "mu_mach_4005073a",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x40050d08, H("d1fc0008eda27310"), "multi", "mu_mach_40050d08",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x400532b6, H("d1fc0008eda27310"), "multi", "mu_mach_400532b6",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x40053886, H("d1fc0008eda27310"), "multi", "mu_mach_40053886",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x40053f3e, H("d1fc0008eda27310"), "multi", "mu_mach_40053f3e",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x40053f96, H("d1fc0008eda27310"), "multi", "mu_mach_40053f96",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x4005405c, H("d9fc0008eda27314"), "multi", "mu_mach_4005405c",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x4005483c, H("d1fc0008eda27310"), "multi", "mu_mach_4005483c",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x40054894, H("d1fc0008eda27310"), "multi", "mu_mach_40054894",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x40054962, H("d9fc0008eda27314"), "multi", "mu_mach_40054962",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x40054d5c, H("d1fc0008eda21810"), "multi", "mu_mach_40054d5c",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x40055096, H("d1fc0008eda21c10"), "multi", "mu_mach_40055096",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x4005a990, H("d1fc0008eda27110"), "multi", "mu_mach_4005a990",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x4005ba84, H("d1fc0008eda27510"), "multi", "mu_mach_4005ba84",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x4005ccda, H("d1fc0008eda27510"), "multi", "mu_mach_4005ccda",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x4005cdd6, H("d1fc0008eda27510"), "multi", "mu_mach_4005cdd6",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x4006fdda, H("d1fc0008eda27310"), "multi", "mu_mach_4006fdda",
+               "MULTI reads as FLEX: its PLAYBACK values in FLEX's block (243)", pad_to=8),
+        Detour(0x4004E4D6, H("71062400e78a"), "multi", "mu_mach_draw",
+               "the page draw shows a MULTI track's PLAYBACK values from FLEX's block (243)"),
+        Detour(0x40004C70, H("73157003c081"), "multi", "mu_dsp_retrig",
+               "the DSP record writer: a MULTI track never signals a DSP retrigger, its stream is continuous (236)"),
         Detour(0x4000cb9a, H("263c80001658"), "multi", "mu_dsp_hook",
                "the frame builder after its record copy: a MULTI track's DSP record has no envelope, XVOL full "
                "(its slot is MULTI's REL; 222)", pad_to=6),
@@ -139,6 +188,10 @@ MODULE = Module(
         Detour(0x4009d862, H("75102207d281"), "multi", "mu_step_type_b",
                "the step handler's PLAYBACK lock defaults (second site): MULTI as FLEX"),
     ),
+    # MULTI FOLDERS (234): knob E pushed (key 0x3c) on the main view's two key tables, press and release.
+    symbol_refs=tuple(SymbolRef(a, 0x4004ECFC, "mf", "mf_epush",
+                                "main view key 0x3c (E pushed): a MULTI track's PLAYBACK page opens AUDIO/MULTI's folders (234)")
+                      for a in (0x400BFFD4, 0x400BFFD8, 0x400C05B8, 0x400C05BC)),
     pokes=(
         Poke(0x4000244E, H("7204"), H("7205"),
              "project loader accepts stored machine type 5"),
