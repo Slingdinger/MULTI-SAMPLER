@@ -113,6 +113,23 @@ mu_release:
         .equ    MAX_SOURCE_FRAMES, 64
         .equ    FETCH_FRAMES, 96            | >= 16 * 4.0 + a ratio's slack
 
+| Q9 timing build: DTCN0 (11.2896 MHz) around each phase of mu_call, summed in mt_acc (mflt.c) and
+| shown a second at a time on the AMP page's F cell. Each keeps every register; TEND changes the CCR.
+        .equ    DTCN0, 0xfc07000c
+        .macro  TBEG slot
+        move.l  %d0,-(%sp)
+        move.l  (DTCN0).l,%d0
+        move.l  %d0,mt_ts+4*\slot
+        move.l  (%sp)+,%d0
+        .endm
+        .macro  TEND slot
+        move.l  %d0,-(%sp)
+        move.l  (DTCN0).l,%d0
+        sub.l   mt_ts+4*\slot,%d0
+        add.l   %d0,mt_acc+4*\slot
+        move.l  (%sp)+,%d0
+        .endm
+
 | MULTI ADSR (222). Detour 0x4004d948 (8 bytes: `link.w %fp,#-152` ; `movem.l %d2-%d7/%a2-%a5,(%sp)`), the
 | main view's draw (its page knobs at 0x4004e5..): the AMP page's labels as the active track's machine
 | wants them (mu_amp_ui, mu.c).
@@ -147,7 +164,27 @@ mu_dsp_retrig:
         moveq   #3,%d0
         and.l   %d1,%d0
         jmp     (0x40004c76).l
-1:      moveq   #0,%d1                    | MULTI: no DSP retrigger (Z set: the no-trigger path)
+| 250: a MULTI track retriggers the DSP when its note starts with no voice ringing (mu_env_st all 0):
+| the FX envelopes (FILTER's ENV ...) start at a note played from silence, and a note over ringing
+| ones (legato, chords) keeps the stream going -- no click (236). Before, never: the FX envelopes
+| never fired on MULTI (Zach, 22 Nov 2026).
+1:      mvs.b   (%a5),%d1                 | this frame's trigger flags
+        moveq   #3,%d0
+        and.l   %d1,%d0
+        beq.s   3f
+        move.l  %d4,%d0                   | a trigger: every envelope of the track idle before it?
+        lsl.l   #3,%d0                    | (the writer runs before the voice trigger: mu_env_st is
+        lea     mu_env_st,%a0             | the state before this note)
+        adda.l  %d0,%a0
+        moveq   #7,%d0
+2:      tst.b   (%a0)+
+        bne.s   3f                        | a voice rings: no retrigger
+        subq.l  #1,%d0
+        bpl.s   2b
+        moveq   #3,%d0                    | from silence: stock's retrigger
+        and.l   %d1,%d0
+        jmp     (0x40004c76).l
+3:      moveq   #0,%d1                    | MULTI: no DSP retrigger (Z set: the no-trigger path)
         moveq   #0,%d0
         jmp     (0x40004c76).l
 
@@ -159,6 +196,9 @@ mu_dsp_hook:
         movem.l %d0-%d1/%a0-%a1,(%sp)
         move.l  122(%sp),-(%sp)
         jsr     mu_dsp_amp
+        addq.l  #4,%sp
+        move.l  122(%sp),-(%sp)           | MULTIFILTER (253): the DSP's FILTER held open
+        jsr     mflt_dsp
         addq.l  #4,%sp
         movem.l (%sp),%d0-%d1/%a0-%a1
         lea     16(%sp),%sp
@@ -238,9 +278,68 @@ mu_config_tstr:
         mulu.l  %d1,%d0
         lea     (0x80000834).l,%a0
         clr.b   (%a0,%d0.l)               | TSTR OFF in the live config
+        clr.b   -3(%a0,%d0.l)             | 252: SLIC OFF, LEN mode OFF (the whole sample) and RATE
+        clr.b   -2(%a0,%d0.l)             | mode PTCH: SETUP's SLIC, LEN and RATE are blank on MULTI
+        clr.b   -1(%a0,%d0.l)
+        moveq   #1,%d1                    | 252: AMP SETUP held at its defaults on MULTI (blank there):
+        move.b  %d1,8(%a0,%d0.l)          | AMP RTRG
+        move.b  %d1,9(%a0,%d0.l)          | SYNC ON
+        clr.b   10(%a0,%d0.l)             | ATCK LIN
+        clr.b   11(%a0,%d0.l)             | FX1 ANLG
+        clr.b   12(%a0,%d0.l)             | FX2 ANLG
+        lea     -12(%sp),%sp              | 245: a single cycle loops (LOOP ON, 4 bytes before TSTR)
+        movem.l %d0-%d1/%a0,(%sp)
+        move.l  %d2,-(%sp)
+        jsr     mf_is_sc
+        addq.l  #4,%sp
+        tst.l   %d0
+        movem.l (%sp),%d0-%d1/%a0
+        lea     12(%sp),%sp
+        beq.w   .pcts_done
+        moveq   #1,%d1
+        move.b  %d1,-4(%a0,%d0.l)
 .pcts_done:
         lsl.l   #3,%d2                    | displaced
         jmp     (0x4000c146).l
+
+| 253: the LEVEL handler's entry (0x4004eb24, the encoder table's encoder 6 via STEP VIEW's sg_lvl):
+| on a MULTI track's AMP page the turn is ATK's (mf_lvl_take, mf.c), else the stock's track level.
+        .global mu_lvl
+mu_lvl:
+        move.l  8(%sp),-(%sp)             | the delta
+        move.l  8(%sp),-(%sp)             | the encoder
+        jsr     mf_lvl_take
+        addq.l  #8,%sp
+        tst.l   %d0
+        beq.s   1f
+        rts
+1:      lea     -16(%sp),%sp              | displaced
+        movem.l %d2-%d5,(%sp)
+        jmp     (0x4004eb2c).l
+
+| 260: stock's encoder dispatch (0x40031944: encoder, detents) -- D / E showing HPQ / LPQ on
+| MULTIFILTER's page turn the Q (mf_q_turn) -- and stock's key handler (0x40031734: code, down) --
+| a click on D / E toggles which one shows (mf_q_key, never taking the key).
+        .global mu_qturn, mu_qkey
+mu_qturn:
+        move.l  8(%sp),-(%sp)
+        move.l  8(%sp),-(%sp)
+        jsr     mf_q_turn
+        addq.l  #8,%sp
+        tst.l   %d0
+        beq.s   1f
+        rts
+1:      move.l  %a2,-(%sp)                | displaced
+        move.l  8(%sp),%d1
+        jmp     (0x4003194a).l
+mu_qkey:
+        move.l  8(%sp),-(%sp)
+        move.l  8(%sp),-(%sp)
+        jsr     mf_q_key
+        addq.l  #8,%sp
+        lea     -16(%sp),%sp              | displaced
+        movem.l %d2-%d4/%a2,(%sp)
+        jmp     (0x4003173c).l
 
 | Detour at 0x40004100, where the increment builder recomputes a track's
 | increment (only on a retrigger or a pitch change; otherwise it reuses
@@ -370,26 +469,70 @@ mu_voice_trigger:
         lea     mu_extra_voices(%pc),%a2
         adda.l  %d1,%a2                  | the track's first extension
         moveq   #0,%d0
+        lea     -12(%sp),%sp             | 269: over the voice cap (mflt_cap, the last chunk's load),
+        movem.l %d1/%a0/%a2,(%sp)        | no free voice: the quietest is taken. Q7: a0 (the primary,
+        move.l  %d2,-(%sp)               | the copy's source below) kept: 269 lost it and every
+        jsr     mflt_cap                 | handed-off voice was copied from mflt_ellast (mono)
+        addq.l  #4,%sp
+        movem.l (%sp),%d1/%a0/%a2
+        lea     12(%sp),%sp
+        tst.l   %d0
+        bne.s   .pvt_quiet
+        moveq   #0,%d0
 1:      tst.b   (%a2)
-        beq.s   .pvt_pick                | free
+        beq.w   .pvt_pick                | free
         lea     VOICE_SIZE(%a2),%a2
         addq.l  #1,%d0
         cmpi.l  #EXTRA_PER_TRACK,%d0
         bcs.s   1b
+| 259: none free: the QUIETEST voice, one in its release before any held one (its envelope level,
+| mu_env_lvl Q16, plus 0x40000 when held). Before, the first one in release, else the round-robin
+| slot: a loud voice was cut mid-wave and clicked (Zach, 23 Nov 2026: holding notes and playing
+| new ones fast).
+.pvt_quiet:
+        lea     -20(%sp),%sp
+        movem.l %d4-%d6/%a0/%a3,(%sp)    | Q7: a0 kept (the loop walks the extensions with it)
         lea     mu_env_st,%a2            | envelope states t * 8 + 1 + e: 4 = release
+        lea     mu_env_lvl,%a3           | levels, the same index, longs
         move.l  %d2,%d1
         lsl.l   #3,%d1
-        lea     1(%a2,%d1.l),%a2
+        addq.l  #1,%d1                   | t * 8 + 1
+        moveq   #-1,%d5                  | the best score (unsigned max)
+        moveq   #0,%d6                   | its slot
+        move.l  %d2,%d0                  | 269: a0 the track's first extension (a free one scores
+        lsl.l   #3,%d0                   | last: under the voice cap a sounding one is taken)
+        sub.l   %d2,%d0
+        move.l  #VOICE_SIZE,%d3
+        mulu.l  %d3,%d0
+        lea     mu_extra_voices(%pc),%a0
+        adda.l  %d0,%a0
         moveq   #0,%d0
+2:      move.l  (%a3,%d1.l*4),%d4
         moveq   #4,%d3
-2:      cmp.b   (%a2,%d0.l),%d3
-        beq.s   .pvt_pick
+        cmp.b   (%a2,%d1.l),%d3
+        beq.s   3f
+        addi.l  #0x40000,%d4             | held: after every voice in its release
+        moveq   #1,%d3                   | Q6: in its attack at level 0 = not played yet (a chord's
+        cmp.b   (%a2,%d1.l),%d3          | note handed off this tick): after every held voice, or
+        bne.s   3f                       | the chord's notes took each other's voice
+        cmpi.l  #0x40000,%d4
+        bne.s   3f
+        move.l  #0x60000,%d4
+3:      tst.b   (%a0)
+        bne.s   5f
+        moveq   #-2,%d4                  | free: last
+5:      cmp.l   %d5,%d4
+        bcc.s   4f
+        move.l  %d4,%d5
+        move.l  %d0,%d6
+4:      lea     VOICE_SIZE(%a0),%a0
+        addq.l  #1,%d1
         addq.l  #1,%d0
         cmpi.l  #EXTRA_PER_TRACK,%d0
         bcs.s   2b
-        lea     mu_next(%pc),%a1
-        moveq   #0,%d0
-        move.b  (%a1,%d2.l),%d0          | every voice held: the round-robin slot
+        move.l  %d6,%d0
+        movem.l (%sp),%d4-%d6/%a0/%a3
+        lea     20(%sp),%sp
 .pvt_pick:
         move.l  (%sp)+,%d3
         lea     mu_next(%pc),%a1
@@ -481,6 +624,8 @@ mu_voice_trigger:
         clr.l   (%a1,%d1.l*4)
         lea     mu_ext_carry(%pc),%a1
         clr.l   (%a1,%d1.l*4)
+        lea     mu_rd_stable(%pc),%a1     | R2: the reader waits for a stock render of this record
+        clr.b   (%a1,%d1.l)
         bra.s   .pvt_done
 
 | A chromatic press leaves its key and octave shift pending; the trigger it
@@ -516,6 +661,14 @@ mu_voice_trigger:
         move.l  %d2,-(%sp)
         jsr     mu_env_press
         lea     12(%sp),%sp
+        move.l  12(%sp),-(%sp)            | MULTIFILTER (253): the voice's filter and envelope move with it
+        lea     mu_primary_note(%pc),%a1
+        moveq   #0,%d0
+        move.b  (%a1,%d2.l),%d0
+        move.l  %d0,-(%sp)
+        move.l  %d2,-(%sp)
+        jsr     mflt_press
+        lea     12(%sp),%sp
         movem.l (%sp),%d1/%a0
         lea     8(%sp),%sp
         rts
@@ -542,6 +695,10 @@ mu_call:
         bsr.w   mu_is_track
         tst.l   %d0
         beq.w   .reset_mono
+        TBEG    0                         | Q9: MULTI's render
+        move.l  %d2,-(%sp)                | R1: the load guard's clock, over all MULTI tracks
+        jsr     mflt_begin
+        addq.l  #4,%sp
 
         move.l  %d2,%d0
         moveq   #48,%d1
@@ -650,7 +807,10 @@ mu_call:
 .gain_done:
         clr.l   mu_voice_selector
         movea.l 40(%a5),%a4
+        TBEG    1
         bsr.w   .render
+        TEND    1                         | Q9: the primary's stock render
+        addq.l  #1,mt_acc+28              | a voice-chunk
         lea     mu_prim_inc(%pc),%a0      | the primary's rendered increment
         move.l  %d7,(%a0,%d2.l*4)
         lea     mu_prim_ok(%pc),%a0
@@ -658,8 +818,11 @@ mu_call:
         move.b  %d0,(%a0,%d2.l)
         clr.l   -(%sp)                    | MULTI ADSR (222): the primary's envelope, this chunk
         move.l  %d2,-(%sp)
+        TBEG    2
         jsr     mu_env_step
+        TEND    2
         addq.l  #8,%sp
+        TBEG    6                         | Q9: the primary's gain
         movea.l 40(%a5),%a0
         cmpi.l  #65536,%d0
         bcs.s   .scale_env
@@ -689,6 +852,16 @@ mu_call:
         bpl.s   1b
         move.l  (%sp)+,%d7
 .ext_start:
+        TEND    6
+        move.l  %d7,-(%sp)                | MULTIFILTER (253): the primary's own filter, before the mix
+        move.l  %d5,-(%sp)
+        move.l  40(%a5),-(%sp)
+        clr.l   -(%sp)
+        move.l  %d2,-(%sp)
+        TBEG    5
+        jsr     mflt_run
+        TEND    5
+        lea     20(%sp),%sp
         moveq   #1,%d3
         moveq   #0,%d4                    | the extension's offset from a2
 .ext_loop:
@@ -696,14 +869,27 @@ mu_call:
         beq.w   .ext_next
         move.l  %d3,-(%sp)                | MULTI ADSR (222): this voice's envelope, this chunk
         move.l  %d2,-(%sp)
+        TBEG    2
         jsr     mu_env_step
+        TEND    2
         addq.l  #8,%sp
         tst.l   %d0
         beq.w   .ext_next                 | silent: ends at the next chunk (mu_env_pre)
         move.l  %d0,-(%sp)
         move.l  %d3,mu_voice_selector
+        addq.l  #1,mt_acc+28              | Q9: a voice-chunk
         bsr.w   .render_ext
         clr.l   mu_voice_selector
+        move.l  %d7,-(%sp)                | MULTIFILTER (253): this voice's filter, before the mix
+        move.l  %d5,-(%sp)
+        pea     mu_scratch(%pc)
+        move.l  %d3,-(%sp)
+        move.l  %d2,-(%sp)
+        TBEG    5
+        jsr     mflt_run
+        TEND    5
+        lea     20(%sp),%sp
+        TBEG    6                         | Q9: the voice's gain and mix
         move.l  (%sp)+,%d0
         movea.l 40(%a5),%a0
         lea     mu_scratch(%pc),%a1
@@ -727,6 +913,7 @@ mu_call:
         subq.l  #1,%d0
         bpl.s   .mix
         move.l  (%sp)+,%d2
+        TEND    6
         bra.s   .ext_next
 .mix_env:
         lea     -8(%sp),%sp
@@ -752,13 +939,23 @@ mu_call:
         bpl.s   2b
         movem.l (%sp),%d2/%d7
         lea     8(%sp),%sp
+        TEND    6
 .ext_next:
         addi.l  #VOICE_SIZE,%d4
         addq.l  #1,%d3
         cmpi.l  #EXTRA_PER_TRACK+1,%d3
         bcs.w   .ext_loop
+        move.l  %d5,-(%sp)                | 261: the declick offset over the track's mix
+        move.l  40(%a5),-(%sp)
+        move.l  %d2,-(%sp)
+        jsr     mu_dc_apply
+        lea     12(%sp),%sp
+        move.l  %d2,-(%sp)                | R1: this track's work into the chunk's load
+        jsr     mflt_end
+        addq.l  #4,%sp
+        TEND    0
         clr.l   mu_voice_selector
-        bra.s   .done
+        bra.w   .done
 
 .reset_mono:
         move.l  %d2,%d0
@@ -810,6 +1007,294 @@ mu_call:
         lea     24(%sp),%sp
         rts
 
+| R2: MULTI's own sample reader. .render_count for an extension (d4 = its flat index): d0 raw source
+| frames to a4, the voice advanced by them, exactly as the stock renderer leaves both -- without its
+| per-call setup (about 335 instructions and 7 a frame of position walk for a 6-instruction-a-frame
+| copy). The stock setup recomputes the voice's segments, loop mode and direction from the track's
+| settings every call; the reader runs only where that is known to change nothing:
+|   - the last stock render of this record left its segments (+40..+63), loop mode (+23) and
+|     direction (+36) as it found them (mu_rd_stable), and
+|   - the settings it read are the same now (mu_rd_sig: STRT, LEN, RATE, LOOP, TSTR of the lane), and
+|   - the voice plays forward, untimestretched, FLEX, its sample still loaded, and every frame asked
+|     for lies inside the current segment (no end, no loop wrap this call).
+| Anything else is the stock render, which then decides whether the reader may take the next call.
+| The frames come through stock's own position-to-memory routine (pointer and contiguous run for a
+| position: the page table of the sample arena), copied by stock's four formats.
+| The timestretch window of the record (+26, +80) stands still while the reader runs: untimestretched
+| it crossfades a position with itself. +76 moves with +72 so a window left mid-fade stays aligned.
+| Clobbers d0/d1/a0/a1, as the stock call.
+        .equ    RD_MAP, 0x40095bdc          | (voice, position) -> d0 = address, d1 = frames there
+        .equ    RD_LANES, 0x80000510        | + 384 * the render's second argument + 48 * track
+.fetch:
+        tst.b   mu_reader
+        beq.w   .render_count
+        lea     -36(%sp),%sp
+        movem.l %d2-%d7/%a2-%a4,(%sp)
+        move.l  %d0,%d6                   | frames
+        move.l  %d4,%d0
+        move.l  #VOICE_SIZE,%d1
+        mulu.l  %d1,%d0
+        lea     mu_extra_voices(%pc),%a2
+        adda.l  %d0,%a2                   | the voice
+        move.l  48(%a5),%d0
+        moveq   #48,%d1
+        mulu.l  %d1,%d0
+        move.l  44(%a5),%d1
+        move.l  #384,%d2
+        mulu.l  %d2,%d1
+        add.l   %d1,%d0
+        lea     (RD_LANES).l,%a0
+        adda.l  %d0,%a0                   | the lane the stock setup reads
+        move.w  2(%a0),%d2
+        swap    %d2
+        move.w  4(%a0),%d2                | d2 = STRT, LEN words
+        mvz.w   6(%a0),%d3
+        lsl.l   #8,%d3
+        move.b  24(%a0),%d3
+        lsl.l   #8,%d3
+        move.b  28(%a0),%d3               | d3 = RATE word, LOOP, TSTR
+        lea     mu_rd_sig(%pc),%a3
+        move.l  %d4,%d0
+        lsl.l   #3,%d0
+        adda.l  %d0,%a3                   | this extension's two longs
+        lea     mu_rd_stable(%pc),%a0
+        tst.b   (%a0,%d4.l)
+        beq.w   .fd_stock
+        cmp.l   (%a3),%d2
+        bne.w   .fd_stock
+        cmp.l   4(%a3),%d3
+        bne.w   .fd_stock
+        tst.b   (%a2)
+        beq.w   .fd_stock                 | idle: stock clears the destination
+        moveq   #1,%d0
+        cmp.b   20(%a2),%d0
+        bne.w   .fd_stock                 | not FLEX (1): STATIC (0) streams through another routine
+        tst.b   24(%a2)
+        bne.w   .fd_stock                 | timestretched
+        tst.w   36(%a2)
+        ble.w   .fd_stock                 | reverse
+        move.b  34(%a2),%d0
+        cmp.b   35(%a2),%d0
+        bne.w   .fd_stock                 | a direction change pending
+        movea.l 4(%a2),%a0                | the sample slot, as stock's first checks
+        tst.l   8(%a0)
+        bne.w   .fd_stock
+        tst.l   16(%a0)
+        ble.w   .fd_stock
+        move.l  20(%a0),%d0
+        cmp.l   16(%a2),%d0
+        bne.w   .fd_stock
+        move.l  72(%a2),%d0
+        cmp.l   68(%a2),%d0
+        bne.w   .fd_stock                 | read and nominal positions apart
+        cmp.l   48(%a2),%d0
+        blt.w   .fd_stock
+        add.l   %d6,%d0
+        cmp.l   52(%a2),%d0
+        bge.w   .fd_stock                 | reaches the segment's end: stock's end and loop logic
+        moveq   #0,%d7
+        move.b  30(%a2),%d7               | 0 24-bit mono, 1 24-bit stereo, 2 16-bit mono, 3 16-bit stereo
+        cmpi.l  #3,%d7
+        bhi.w   .fd_stock
+        moveq   #2,%d0
+        cmp.b   mu_reader,%d0
+        beq.s   .fd_proof
+        movea.l %a4,%a3
+        bsr.w   .fd_own
+        addq.l  #1,mu_rd_own
+        movem.l (%sp),%d2-%d7/%a2-%a4
+        lea     36(%sp),%sp
+        rts
+| mu_reader 2, the port's proof: the same fetch both ways from the same record, the frames and the
+| positions compared, the stock result kept. A frame may differ only inside the record's crossfade
+| window (+26 negative), by the rounding of stock's two fade weights (under 1/16384 of the sample).
+.fd_proof:
+        lea     mu_pf_rec(%pc),%a0
+        movea.l %a2,%a1
+        moveq   #41,%d0
+1:      move.l  (%a1)+,(%a0)+
+        subq.l  #1,%d0
+        bpl.s   1b
+        move.b  26(%a2),%d2               | the window state the fetch starts in
+        lea     mu_pf_buf(%pc),%a3
+        bsr.w   .fd_own
+        move.l  68(%a2),-(%sp)
+        move.l  72(%a2),-(%sp)
+        lea     mu_pf_rec(%pc),%a0
+        movea.l %a2,%a1
+        moveq   #41,%d0
+1:      move.l  (%a0)+,(%a1)+
+        subq.l  #1,%d0
+        bpl.s   1b
+        move.l  %d6,%d0
+        bsr.w   .render_count
+        move.l  (%sp)+,%d0
+        cmp.l   72(%a2),%d0
+        beq.s   1f
+        addq.l  #1,mu_pf_badpos
+1:      move.l  (%sp)+,%d0
+        cmp.l   68(%a2),%d0
+        beq.s   1f
+        addq.l  #1,mu_pf_badpos
+1:      movea.l %a4,%a0
+        lea     mu_pf_buf(%pc),%a1
+        move.l  %d6,%d5
+        add.l   %d5,%d5                   | two words a frame
+        bra.s   4f
+2:      move.l  (%a0)+,%d0                | stock
+        move.l  (%a1)+,%d1                | the reader
+        cmp.l   %d0,%d1
+        beq.s   4f
+        tst.b   %d2
+        bge.s   3f                        | outside a crossfade: any difference is a fault
+        sub.l   %d0,%d1
+        bpl.s   1f
+        neg.l   %d1
+1:      tst.l   %d0
+        bpl.s   1f
+        neg.l   %d0
+1:      moveq   #14,%d3
+        lsr.l   %d3,%d0
+        cmp.l   %d0,%d1
+        bhi.s   3f
+        addq.l  #1,mu_pf_xf
+        bra.s   4f
+3:      addq.l  #1,mu_pf_bad
+4:      subq.l  #1,%d5
+        bge.s   2b
+        addq.l  #1,mu_pf_n
+        movem.l (%sp),%d2-%d7/%a2-%a4
+        lea     36(%sp),%sp
+        rts
+| The reader itself: d6 frames of voice a2 (format d7) to a3. Clobbers d0/d1/d3/d5/a0/a1/a3.
+.fd_own:
+        move.l  %d6,%d5                   | frames left
+.fd_run:
+        move.l  72(%a2),-(%sp)
+        move.l  %a2,-(%sp)
+        jsr     (RD_MAP).l
+        addq.l  #8,%sp
+        tst.l   %d1
+        ble.w   .fd_end
+        cmp.l   %d5,%d1
+        bls.s   1f
+        move.l  %d5,%d1
+1:      add.l   %d1,72(%a2)
+        sub.l   %d1,%d5
+        movea.l %d0,%a0
+        move.l  %d1,%d0
+        cmpi.l  #3,%d7
+        beq.s   .fd_s16n
+        cmpi.l  #2,%d7
+        beq.s   .fd_m16n
+        tst.l   %d7
+        beq.s   .fd_m24n
+        bra.s   .fd_s24n
+.fd_s16:
+        move.w  (%a0)+,(%a3)+
+        clr.w   (%a3)+
+        move.w  (%a0)+,(%a3)+
+        clr.w   (%a3)+
+.fd_s16n:
+        subq.l  #1,%d0
+        bge.s   .fd_s16
+        bra.s   .fd_next
+.fd_m16:
+        mvz.w   (%a0)+,%d1
+        swap    %d1
+        move.l  %d1,(%a3)+
+        move.l  %d1,(%a3)+
+.fd_m16n:
+        subq.l  #1,%d0
+        bge.s   .fd_m16
+        bra.s   .fd_next
+.fd_m24:
+        move.l  (%a0),%d1
+        addq.l  #3,%a0
+        clr.b   %d1
+        move.l  %d1,(%a3)+
+        move.l  %d1,(%a3)+
+.fd_m24n:
+        subq.l  #1,%d0
+        bge.s   .fd_m24
+        bra.s   .fd_next
+.fd_s24:
+        move.l  (%a0)+,%d1
+        move.l  %d1,%d3
+        swap    %d3
+        move.w  (%a0)+,%d3
+        clr.b   %d1
+        lsl.l   #8,%d3
+        move.l  %d1,(%a3)+
+        move.l  %d3,(%a3)+
+.fd_s24n:
+        subq.l  #1,%d0
+        bge.s   .fd_s24
+.fd_next:
+        tst.l   %d5
+        bgt.w   .fd_run
+        bra.s   .fd_done
+.fd_end:                                  | no frames at the position: the voice ends, as stock
+        clr.b   (%a2)
+        bra.s   2f
+1:      clr.l   (%a3)+
+        clr.l   (%a3)+
+2:      subq.l  #1,%d5
+        bge.s   1b
+.fd_done:
+        add.l   %d6,68(%a2)
+        add.l   %d6,76(%a2)
+        rts
+| The stock render, and whether it changed the record's segments, loop mode or direction.
+.fd_stock:
+        move.l  %d2,(%a3)
+        move.l  %d3,4(%a3)
+        lea     -28(%sp),%sp
+        move.l  40(%a2),(%sp)
+        move.l  44(%a2),4(%sp)
+        move.l  48(%a2),8(%sp)
+        move.l  52(%a2),12(%sp)
+        move.l  56(%a2),16(%sp)
+        move.l  60(%a2),20(%sp)
+        mvz.w   36(%a2),%d0
+        lsl.l   #8,%d0
+        move.b  23(%a2),%d0
+        move.l  %d0,24(%sp)
+        move.l  %d6,%d0
+        bsr.w   .render_count
+        moveq   #0,%d1
+        move.l  40(%a2),%d0
+        cmp.l   (%sp),%d0
+        bne.s   1f
+        move.l  44(%a2),%d0
+        cmp.l   4(%sp),%d0
+        bne.s   1f
+        move.l  48(%a2),%d0
+        cmp.l   8(%sp),%d0
+        bne.s   1f
+        move.l  52(%a2),%d0
+        cmp.l   12(%sp),%d0
+        bne.s   1f
+        move.l  56(%a2),%d0
+        cmp.l   16(%sp),%d0
+        bne.s   1f
+        move.l  60(%a2),%d0
+        cmp.l   20(%sp),%d0
+        bne.s   1f
+        mvz.w   36(%a2),%d0
+        lsl.l   #8,%d0
+        move.b  23(%a2),%d0
+        cmp.l   24(%sp),%d0
+        bne.s   1f
+        moveq   #1,%d1
+1:      lea     28(%sp),%sp
+        lea     mu_rd_stable(%pc),%a0
+        move.b  %d1,(%a0,%d4.l)
+        addq.l  #1,mu_rd_stock
+        movem.l (%sp),%d2-%d7/%a2-%a4
+        lea     36(%sp),%sp
+        rts
+
 | Render extension d3 (1..3) of track d2 into mu_scratch + (d3-1)*512 as
 | d5 stereo frames at the PRIMARY's source rate (d7 = primary increment).
 |
@@ -820,6 +1305,7 @@ mu_call:
 | and p stays in [0,1) relative to the first carried frame.  A voice fresh
 | from mu_voice_trigger has no carried frames and p = 0.
 .render_ext:
+        TBEG    3                         | Q9: the extension's render, fetch and interpolation
         lea     -36(%sp),%sp
         movem.l %d2-%d7/%a2-%a4,(%sp)
         move.l  %d2,%d4
@@ -898,7 +1384,9 @@ mu_call:
         bhi.s   .re_slow
         movea.l %a3,%a4
         move.l  %d5,%d0
-        bsr.w   .render_count
+        TBEG    4
+        bsr.w   .fetch
+        TEND    4
         addq.l  #1,mu_fast
         bra.w   .re_out
 .re_slow:
@@ -957,7 +1445,9 @@ mu_call:
         move.l  %d0,-(%sp)
         move.l  %d1,-(%sp)
         move.l  %d1,%d0
-        bsr.w   .render_count
+        TBEG    4
+        bsr.w   .fetch
+        TEND    4
         move.l  (%sp)+,%d1
         move.l  (%sp)+,%d0
         lsl.l   #3,%d1
@@ -1043,6 +1533,7 @@ mu_call:
 .re_out:
         movem.l (%sp),%d2-%d7/%a2-%a4
         lea     36(%sp),%sp
+        TEND    3
         rts
 
 | MULTI (233). mu_div16: d0 = d0 * 65536 / d1 (both >> 8, then the integer part and two 8-bit
@@ -1685,6 +2176,25 @@ mu_release_key:
         move.l  %d3,-(%sp)
         move.l  %d3,%d1
         bsr.w   .pck_encode              | d3 = pitch byte, d2 = octave shift
+| 245: a single cycle (mf.c mf_sc) answers its own octave shift and PTCH byte over the whole keyboard.
+        lea     -16(%sp),%sp
+        movem.l %d1-%d3/%a1,(%sp)
+        move.l  %d1,-(%sp)               | owner
+        move.l  %d4,-(%sp)               | track
+        jsr     mf_sc
+        addq.l  #8,%sp
+        movem.l (%sp),%d1-%d3/%a1
+        lea     16(%sp),%sp
+        btst    #17,%d0
+        beq.s   7f
+        move.l  %d0,%d3
+        andi.l  #0xff,%d3                | the PTCH byte
+        move.l  %d0,%d2
+        lsr.l   #8,%d2
+        extb.l  %d2                      | the octave shift
+        moveq   #-1,%d0                  | no slot lock
+        bra.s   .ak_slot
+7:
 | MULTI: a track whose sample is named with a note plays the multisample: mu_ms
 | (mu.c) answers the nearest note's slot and its PTCH byte, no octave shift.
         lea     -16(%sp),%sp
@@ -2021,6 +2531,32 @@ mu_prim_ok:
         .byte   0,0,0,0,0,0,0,0
 mu_slow:
         .long   0
+| R2: the reader. mu_reader 0 = every fetch through the stock render (the port's comparison).
+        .global mu_reader, mu_rd_own, mu_rd_stock, mu_rd_sig, mu_rd_stable
+mu_rd_own:
+        .long   0                           | fetches the reader served
+mu_rd_stock:
+        .long   0                           | ... and the stock render
+mu_rd_sig:
+        .fill   112,4,0xffffffff            | per extension: the settings its last stock render read
+mu_rd_stable:
+        .zero   56                          | ... and whether that render left the record as it was
+mu_reader:
+        .byte   1
+        .balign 4
+        .global mu_pf_n, mu_pf_xf, mu_pf_bad, mu_pf_badpos
+mu_pf_n:
+        .long   0                           | proof: fetches compared
+mu_pf_xf:
+        .long   0                           | ... words differing by stock's crossfade rounding
+mu_pf_bad:
+        .long   0                           | ... words differing otherwise
+mu_pf_badpos:
+        .long   0                           | ... positions differing after the fetch
+mu_pf_rec:
+        .zero   168
+mu_pf_buf:
+        .zero   512
 | objcopy omits trailing all-zero bytes. Keep all state inside the image.
 mu_runtime_end_marker:
         .long   0x504f4c59                  | "POLY"
@@ -2105,6 +2641,36 @@ mu_mach_draw:                             | the page draw's value index (0x4004e
 1:      move.l  %d0,%d2
         lsl.l   #3,%d2
         jmp     (0x4004e4dc).l
+
+| 248: the Part apply (0x40009184, 0x40001f7c, 0x4000993a) copies the PLAYBACK pages into the
+| live lanes by machine * 6 too: on MULTI it copied machine 5's block (the next track's STATIC
+| values, 243's old home) -- a project load, a preset or a set's DEFAULT left RATE at an old +32
+| (an octave down) until the knob was turned (Zach, 22 Nov 2026). FLEX's block for MULTI.
+        .global mu_apply_a, mu_apply_b, mu_apply_c
+mu_apply_a:
+        move.l  %d7,%d0
+        cmpi.l  #POLY_TYPE,%d0
+        bne.s   1f
+        moveq   #1,%d0
+1:      move.l  %d0,%d1
+        add.l   %d0,%d0
+        jmp     (0x4000918a).l
+mu_apply_b:
+        move.l  %d7,%d0
+        cmpi.l  #POLY_TYPE,%d0
+        bne.s   1f
+        moveq   #1,%d0
+1:      move.l  %d0,%d1
+        add.l   %d0,%d0
+        jmp     (0x40001f82).l
+mu_apply_c:
+        move.l  84(%sp),%d0
+        cmpi.l  #POLY_TYPE,%d0
+        bne.s   1f
+        moveq   #1,%d0
+1:      move.l  %d0,%d1
+        add.l   %d0,%d0
+        jmp     (0x40009944).l
 
 | MULTI (214): stock's lock restore at a trig (0x4000c458) and the step handler's PLAYBACK lock
 | defaults (0x4009d7fe, 0x4009d862) read the Part's PLAYBACK values at machine * 6: type 5 read the
@@ -2875,7 +3441,11 @@ mu_is_ms:
 	addq.l #8,%sp
 	lea mu_cms,%a0
 	mvz.b (%a0,%d2.l),%d0
-	move.l (%sp)+,%d2
+	jne 1f
+	move.l %d2,-(%sp)		| 245: a single cycle takes MIDI notes as their own pitch too
+	jsr mf_is_sc			| (MIDI ROUTING's rt_mnote: no +24)
+	addq.l #4,%sp
+1:	move.l (%sp)+,%d2
 	rts
 .Lmu_C0:
 	.string	"MULTI"
@@ -3072,7 +3642,7 @@ mu_env_step:
 	lea mu_env_st,%a2
 	lea mu_env_lvl,%a1
 	move.l %d4,%a0
-	add.l #-2147481570,%a0
+	add.l #-2147481571,%a0		| 253: SUS lane 13 (B)
 	move.b (%a0),%d0
 	add.l 36(%sp),%d1
 	mvz.b (%a2,%d1.l),%d3
@@ -3096,7 +3666,7 @@ mu_env_step:
 	tst.l %d3
 	jne .Lmu_184
 	move.l %d4,%a3
-	add.l #-2147481571,%a3
+	add.l #-2147481572,%a3		| 253: DEC lane 12 (A)
 	move.b (%a3),%d3
 	moveq #127,%d4
 	move.l #65536,%a0
@@ -3137,7 +3707,7 @@ mu_env_step:
 	tst.b (%a0,%d1.l)
 	jne .Lmu_191
 	move.l %d4,%a0
-	add.l #-2147481567,%a0
+	add.l #-2147481570,%a0		| 253: REL lane 14 (C)
 	move.b (%a0),%d0
 	moveq #127,%d3
 	moveq #1,%d2
@@ -3170,12 +3740,13 @@ mu_env_step:
 	rts
 .Lmu_182:
 	move.l %d4,%a0
-	add.l #-2147481572,%a0
-	move.b (%a0),%d2
+	add.l #-2147481567,%a0		| 253: ATK lane 17 (the LEVEL knob), stored 127 - ATK: the slot's
+	move.b (%a0),%d2		| default 127 (stock XVOL's) is ATK 0
 	moveq #127,%d3
 	moveq #1,%d0
 	swap %d0
 	and.l %d3,%d2
+	eor.l %d3,%d2
 	tst.l %d2
 	jeq .Lmu_186
 	muls.l %d2,%d2
@@ -3305,7 +3876,7 @@ mu_amp_ui:
 	addq.l #6,%d4
 	move.b %d5,(%a0)
 	move.l %d0,%a0
-	moveq #18,%d0
+	moveq #24,%d0			| 253: four slots (A, B, C, F)
 	move.b %d2,(%a1)
 	move.b %d1,(%a0)
 	cmp.l %d4,%d0
@@ -3313,7 +3884,7 @@ mu_amp_ui:
 .Lmu_225:
 	tst.l %d3
 	jeq .Lmu_217
-	moveq #17,%d3
+	moveq #1,%d3			| 253: p5 (F) not drawn, inert: ATK is on LEVEL
 	moveq #64,%d0
 	clr.b %d2
 	clr.b %d1
@@ -3350,7 +3921,7 @@ mu_amp_ui:
 	move.b %d6,(%a0)+
 	move.b %d5,(%a0)
 	move.l %d0,%a0
-	moveq #18,%d0
+	moveq #24,%d0			| 253: four slots (A, B, C, F)
 	move.b %d2,(%a1)
 	move.b %d1,(%a0)
 	cmp.l %d4,%d0
@@ -3511,33 +4082,39 @@ mu_amp_shown:
 	.fill	1,1,0
 	.align	2
 fmt_stock:
+	.long	0			| 253: slot 0 (ATK's: the default)
 	.long	1073984464
 	.long	1073984520
 	.long	1073984644
 	.align	2
 fmt_at:
+	.long	1074608722		| 253: slot 0
 	.long	1074608726
 	.long	1074608730
 	.long	1074608742
 	.align	2
 lab_at:
+	.long	1074608542		| 253: slot 0
 	.long	1074608548
 	.long	1074608554
 	.long	1074608572
 lab_stock:
+	.string	"ATK"
+	.fill	2,1,0
 	.string	"HOLD"
 	.fill	1,1,0
 	.string	"REL"
 	.fill	2,1,0
 	.string	"XVOL"
 	.fill	1,1,0
-lab_multi:
+lab_multi:			| 253: A DEC, B SUS, C REL, F blank (ATK on LEVEL)
 	.string	"DEC"
 	.fill	2,1,0
 	.string	"SUS"
 	.fill	2,1,0
 	.string	"REL"
 	.fill	2,1,0
+	.fill	6,1,0
 	.globl	mu_env_fast
 mu_env_fast:
 	.fill	64,1,0

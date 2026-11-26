@@ -132,7 +132,7 @@ int mu_note(unsigned t, unsigned n, int on) {
 int mu_is_ms(unsigned t) {
     if (t > 7) return 0;
     mu_prep(t, 0);
-    return mu_cms[t];
+    return mu_cms[t] ? 1 : mf_is_sc(t);   /* 245: a single cycle too (the asm in multi.s) */
 }
 
 /* A diagnostic, not called (209): "K<key>S<slot+1>+<semitones>V<voices>" (S- when the track's sample s has no note:
@@ -162,7 +162,8 @@ const char *mu_dbgname(void) {
 /* ---- MULTI ADSR (OctaZach 222): every voice its own envelope, the track's AMP page as ATK DEC SUS / VOL
  * BAL REL (stock's ATK HOLD REL and the slot after BAL, stock's XVOL, which the track's DSP record no
  * longer sees on a MULTI track: mu_dsp_amp sets its ATK 0, HOLD and REL 127 and XVOL 127 there).
- * Values from the live lane (locks included): 0x80000810 + 72 t + 12 ATK, 13 DEC, 14 SUS, 17 REL.
+ * Values from the live lane (locks included): 0x80000810 + 72 t + 12 DEC, 13 SUS, 14 REL (knobs A-C),
+ * 17 ATK stored as 127 - ATK (the LEVEL knob on the AMP page, 253; the slot's default 127 is ATK 0).
  * Times: 0 instant, else 0.3 v^2 + 1 ms over the full range (127: ~4.8 s); SUS v/127.
  * One step a render chunk (16 output samples, ~2756 a second). Voice 0 is the primary (the newest
  * note), 1..7 the extensions. A voice let go releases; at 0 it ends (mu_call stops it). A same note
@@ -206,16 +207,16 @@ void mu_env_release(unsigned t, unsigned v) {
 /* one chunk of voice v of track t: its gain (Q16), 0 and E_OFF when it has ended */
 unsigned mu_env_step(unsigned t, unsigned v) {
     unsigned x = t * 8u + v, l = mu_env_lvl[x];
-    unsigned sus = (LANE(t, 14) & 127u) * 65536u / 127u;
+    unsigned sus = (LANE(t, 13) & 127u) * 65536u / 127u;
     switch (mu_env_st[x]) {
     case E_ATK: {
-        unsigned s = mu_step(LANE(t, 12) & 127u);
+        unsigned s = mu_step(127u - (LANE(t, 17) & 127u));
         l = l + s >= 65536u ? 65536u : l + s;
         if (l >= 65536u) mu_env_st[x] = E_DEC;
         break;
     }
     case E_DEC: {
-        unsigned s = mu_step(LANE(t, 13) & 127u);
+        unsigned s = mu_step(LANE(t, 12) & 127u);
         if (l <= sus + s) {
             l = sus;
             mu_env_st[x] = mu_env_note[x] == 0xffu ? E_REL : E_SUS;
@@ -226,7 +227,7 @@ unsigned mu_env_step(unsigned t, unsigned v) {
         l = sus;
         break;
     case E_REL: {
-        unsigned s = mu_env_fast[x] ? 65536u / 5u : mu_step(LANE(t, 17) & 127u);
+        unsigned s = mu_env_fast[x] ? 65536u / 5u : mu_step(LANE(t, 14) & 127u);
         if (l <= s) { l = 0; mu_env_st[x] = E_OFF; } else l -= s;
         break;
     }
