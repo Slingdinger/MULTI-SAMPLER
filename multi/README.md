@@ -21,10 +21,16 @@ sample.
   fills one MULTI track's eight voices, then the next routed track).
 - **CHROMATIC keys** on the track, at stock's pitches: trig 1 is an octave below the chosen file's
   note (at it after FUNC + RIGHT), and each key picks its nearest file.
-- **MIDI IN** on the track's channel (AUDIO NOTE IN on): notes 72-96, stock's map.
+- **MIDI IN** on the track's channel (AUDIO NOTE IN on): notes 72-96, stock's map. Through MIDI
+  ROUTING's IN, the whole note range.
 
 Each note plays the file with the nearest note among the slots around the track's sample that share
-its name, pitched with a PTCH lock (at most 12 semitones from it). A note that has its own file plays
+its name, pitched with a PTCH lock (at most 12 semitones from it). Past 12 semitones the whole
+octaves go to the voice's octave shift and the rest to the lock, so every MIDI note 0-127 plays in
+tune, up to the voice's speed limit (about four times the sample's rate): from two octaves above a
+file a note drops an octave at a time. The map is built again whenever the count of FLEX slots
+holding a file changes, so notes during a project's load at power-up don't leave a range on the
+wrong files. A note that has its own file plays
 it at its own speed, so the voice is copied straight into the mix (no interpolation): the cheaper
 case, and the reason to sample every key. A track whose sample has no note in its name plays like
 POLY: every voice its own pitch, the same sample.
@@ -37,6 +43,10 @@ release before a held one. Every voice plays at -12 dB however many sound, so a 
 when others start; the mix clips (never wraps) past full scale. A note that takes a sounding voice
 doesn't click: the jump is faded out of the track's mix over about 3 ms.
 
+Each voice is resampled at its own pitch and the track runs at 1.0, so a chord under a high note
+costs each voice only its own ratio. A mono sample is interpolated, gained and mixed once (the
+stereo loops would do it twice).
+
 ## The pages
 
 A MULTI track keeps FLEX's pages, with the controls it has no use for left blank.
@@ -45,7 +55,7 @@ A MULTI track keeps FLEX's pages, with the controls it has no use for left blank
 |---|---|
 | PLAYBACK | PTCH, STRT, RATE. **E is SET**: the loaded set's first four characters; push it for the MULTI window. LEN, RTRG and RTIM are blank. |
 | PLAYBACK SETUP | LOOP only. SLIC, LEN, RATE, TSTR and TSNS are blank and held at their defaults (whole sample, pitch by PTCH, no timestretch). |
-| AMP | The per-note envelope: **ATK** (the LEVEL knob), **DEC SUS REL** (A B C), **VOL BAL** (D E). F reads CPU, MULTI's share of the unit's time. |
+| AMP | The per-note envelope: **ATK** (the LEVEL knob), **DEC SUS REL** (A B C), **VOL BAL** (D E). F is the load reading ([CPU load](#cpu-load)). |
 | AMP SETUP | Blank. |
 | FX1 | With FILTER picked: [MULTIFILTER](#multifilter). |
 
@@ -80,12 +90,22 @@ sweeps alone.
 | C | REL | LPQ: the lowpass's resonance |
 | D | BASE: the highpass. Click D for HPQ. | HP slope: 12 or 24 dB |
 | E | WDTH: the lowpass sits at BASE + WDTH. Click E for LPQ. | LP slope: 12 or 24 dB |
-| F | ENV: how far the envelope moves the band, either way (centre: none) | KEYT: key tracking, 0-200 % around C4 (64 is about 100 %) |
+| F | ENV: how far the envelope moves the band, either way (centre: none). Click F: ENV, ENVB, ENVW. | KEYT: key tracking, 0-200 % around C4 (64 is about 100 %) |
 
 - The band runs from 20 Hz to 20 kHz. A side at its end of the range is skipped and costs nothing.
 - A click on D or E (push and let go, no turn) swaps the knob to that side's resonance until it is
   clicked again; an arrow under the knob marks it.
+- A click of F steps what ENV moves: **ENV** both edges, **ENVB** BASE alone (the top edge stays at
+  BASE + WDTH), **ENVW** the top edge alone. Kept in the Part's FLEX TSTR byte (PLAYBACK SETUP's
+  block, which MULTI never plays: 2 BASE, 3 WDTH, else both), so a preset carries it.
+- The SETUP page's HP and LP slope switches take a turn while D or E shows a Q.
 - The filter is mono: a stereo sample is summed before it.
+- **On the DSP (VOICE LINK).** On a MULTI track of tracks 1-4 with a side of the band on, every voice
+  goes to a slot in the DSP's Y memory before its filter and gain (host command $12, payload B); the
+  DSP filters each slot and adds it to the track's block before the amp stage (`vl_mix`). A voice's
+  coefficients are sent only when they change. With the band fully open the voices are mixed on the
+  ColdFire as before. One such track a frame; tracks 5-8 filter on the ColdFire. `vl_dsp` (1 at
+  power-up) turns it off.
 - The values are saved with the Part, and a MULTI preset carries them.
 
 Without FILTER on FX1 the track's effects are shared by its voices as usual. Their envelopes start
@@ -145,16 +165,23 @@ about 1.5 octaves above the cycle's own pitch.
 MULTI renders its voices on the Octatrack's main processor, beside the sequencer and the screen.
 A load guard keeps it from stalling the audio:
 
-- The load is MULTI's render time over all MULTI tracks, in % of an audio block.
-- Past about 40 %, once four voices sound, a new note takes the quietest sounding voice instead of
+- The load is MULTI's render time over all MULTI tracks, in % of an audio block (16 samples),
+  averaged over the last blocks.
+- Past 40 %, once four voices sound, a new note takes the quietest sounding voice instead of
   a free one. Under four voices a note always gets a free one.
-- Past about 44 %, voices in their release fade out.
-- Past about 52 %, any voice but a track's first fades out, and a new note always takes the
+- Past 44 %, voices in their release fade out, the quietest first, one a block.
+- Past 52 %, any voice but a track's first fades out, and a new note always takes the
   quietest voice.
-- **!** in ATK's cell means the guard faded a voice in the last second.
+- While the DSP carries a track's filter (VOICE LINK) the limits are 46, 50 and 58 %.
+- **!** in ATK's cell means the guard acted in the last second.
+- A second guard on the frame interrupt's own lateness is built but off at power-up
+  (`mu_latelim`).
 
-The AMP page's F cell shows the load. It steps through CPU (the peak, in % of a block), TOT, PRI,
-RND, INT, FLT, MIX, ENV (each part of the render, in tenths of a %) and VOI (the voices sounding).
+The AMP page's F cell shows the load and stays on one reading. First: the last second's worst block
+(top) over its average and the voices sounding on all MULTI tracks. Turning F steps through PRI
+(the first voice), RND (the other voices' sample reads), INT (their interpolation), FLT (the
+filters), MIX (gains and mixes) and ENV (envelopes), each a second's average in tenths of a %;
+those are timed only while one shows.
 
 What costs most: MULTIFILTER at 24 dB with both sides on, notes far from their file (they are
 resampled), stereo samples, and long releases under fast playing.
@@ -167,6 +194,7 @@ resampled), stereo samples, and long releases under fast playing.
 - Not with POLY MACHINE, OCTA303 or SYNTH MACHINE in the same build.
 - The SET box and the AMP and MULTIFILTER pages are drawn through STEP VIEW's page hook: build
   MULTI with [STEP VIEW](https://github.com/Slingdinger/octatrack-step-view) in the same remix.
+- Build it with [VOICE LINK](../voicelink) too: tracks 1-4's filtering goes there by default.
 
 ## Source
 
@@ -175,7 +203,8 @@ resampled), stereo samples, and long releases under fast playing.
 | `multi.s` | The machine: POLY MACHINE's hooks with seven more voices, the fast path, the mix, the sample reader; `mu.c` compiled and appended. |
 | `mu.c` | The multisample: name parsing, the per-track note to slot / PTCH map (built outside the audio path), MIDI ROUTING's entry. |
 | `mf.c`, `mf.s`, `mf_generate.py` | The MULTI window, the pages' drawing and knobs, sets, presets and loading. |
-| `mflt.c`, `mflt.s`, `mflt_generate.py` | MULTIFILTER and the load guard. |
+| `mflt.c`, `mflt.s`, `mflt_generate.py` | MULTIFILTER, the load guard and the VOICE LINK slots it writes. |
+| `../voicelink/voicelink.asm` | VOICE LINK's DSP code: the block's receive, each slot's filter and gain, the mix into the track. |
 | `manifest.py` | The octabam module declaration. |
 
 `mf.c` and `mflt.c` are compiled into their `.s` by the `_generate.py` beside them. Edit the `.c`,

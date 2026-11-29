@@ -9,11 +9,13 @@ A multisampler for the Octatrack MKI/MKII (OS 1.40C), built as two
   picks the file with the nearest note.
 - **[MIDI ROUTING](midi-routing/)** — a routing map in a MIDI track's NOTE SETUP: which MIDI tracks
   play which audio tracks, saved with the project. It feeds MULTI (and plain FLEX / STATIC tracks).
+- **[VOICE LINK](voicelink/)** — a small DSP module. On tracks 1-4 it takes MULTIFILTER's work off the
+  main processor: the voices' filters and gains run on the DSP, so more voices fit.
 
 > **Unofficial, and a work in progress.** A community project, not affiliated with or endorsed by
 > Elektron. No Elektron code is in this repo: you build it into your own copy of the OS. It plays on
 > its author's MKI and is still being tuned for CPU load; the newest changes are tested only in
-> octabam's emulator. Back up your card first.
+> octabam's emulator. See [Known issues](#known-issues). Back up your card first.
 
 ---
 
@@ -25,6 +27,7 @@ A multisampler for the Octatrack MKI/MKII (OS 1.40C), built as two
 - [The filter: MULTIFILTER](#the-filter-multifilter)
 - [Sets and presets](#sets-and-presets)
 - [CPU load](#cpu-load)
+- [Known issues](#known-issues)
 - [MIDI ROUTING](#midi-routing)
 - [Adding it to your build](#adding-it-to-your-build)
 - [History](#history)
@@ -63,12 +66,19 @@ loaded set's name (CHOIR). Push E for the MULTI window.*
 - **Eight voices a track.** A new note takes a free voice. With none free it takes the quietest
   one, a voice in its release before a held one, so a melody doesn't cut a held chord.
 - **Each voice its own file.** The note picks the nearest-note file of the set and plays it with a
-  PTCH lock (at most ±12 semitones from that file).
+  PTCH lock, at most ±12 semitones from that file.
+- **The whole keyboard.** A note further than 12 semitones from every file plays the nearest file
+  whole octaves up or down, then the rest by PTCH, so it stays in tune. A voice reads its sample at
+  most about four times as fast, so from two octaves above a file the note drops an octave at a
+  time: in tune, but low. Sample every octave or so to play the whole range.
+- **Each voice its own speed.** A chord under a high note costs each voice only its own pitch.
 - **Cheap when every key is sampled.** A note with its own file plays at its own speed, so the voice
   is copied straight into the mix. Notes between files are resampled.
 - **Mix:** every voice at -12 dB however many sound, so a note keeps its level as others join. The
   mix clips, never wraps, past full scale. A note that takes a sounding voice doesn't click.
 - **Pitch modulation** (an LFO on PTCH, the PTCH knob) bends every sounding voice together.
+- **After power-up.** The note map is built again as the set's files finish loading, so a note
+  played while the project is still loading doesn't leave a key range on the wrong files.
 - **Single cycles.** A sample of 4096 frames or less loops and is pitched from its own length, no
   note in its name needed. Loaded through the MULTI window it gets a band-limited copy for each
   octave, so it plays in tune over the whole keyboard without aliasing.
@@ -103,7 +113,7 @@ note never restarts the others.
 | B: **SUS** | The level a held note stays at. |
 | C: **REL** | Release time after the key is let go. |
 | D: **VOL**, E: **BAL** | As stock. |
-| F: **CPU** | A readout: MULTI's load (see [CPU load](#cpu-load)). |
+| F | A reading of MULTI's load, not a knob (see [CPU load](#cpu-load)). |
 
 A track turned MULTI starts with ATK 0, DEC 0, SUS 127, REL 2.
 
@@ -116,11 +126,8 @@ filter and filter envelope. A new note starts its own sweep and leaves the held 
 
 ![MULTIFILTER](images/06-multifilter.png)
 
-*FX1 on a MULTI track. The arrows under BASE and WDTH: click the knob for that side's resonance.*
-
-![MULTIFILTER's SETUP page](images/07-multifilter-setup.png)
-
-*Its SETUP page.*
+*FX1 on a MULTI track. The arrows under BASE, WDTH and ENV mean the knob can be clicked (pushed and let
+go without a turn).*
 
 | Knob | Main page | SETUP page |
 |---|---|---|
@@ -130,9 +137,37 @@ filter and filter envelope. A new note starts its own sweep and leaves the held 
 | C | **REL** | **LPQ**: the lowpass's resonance |
 | D | **BASE**: the highpass. Click D for HPQ. | **HP** slope, 12 or 24 dB |
 | E | **WDTH**: the lowpass sits at BASE + WDTH. Click E for LPQ. | **LP** slope, 12 or 24 dB |
-| F | **ENV**: how far the envelope moves the band, up or down (centre: none) | **KEYT**: key tracking, 0-200 % |
+| F | **ENV**: how far the envelope moves the band, up or down (centre: none). Click F for what it moves. | **KEYT**: key tracking, 0-200 % |
 
-The filter is mono (a stereo sample is summed before it). Its values are saved with the Part.
+**Resonance on the main page.** Click D and the knob becomes **HPQ** until it is clicked again; E
+the same for **LPQ**.
+
+![D clicked: HPQ](images/06b-multifilter-hpq.png)
+
+**What ENV moves.** Each click of F steps its label:
+
+| F reads | The envelope moves |
+|---|---|
+| **ENV** | Both edges: the whole band sweeps. |
+| **ENVB** | BASE alone: the highpass sweeps, the lowpass stays at BASE + WDTH. |
+| **ENVW** | The top edge alone: the lowpass sweeps, the highpass stays. |
+
+![ENVB](images/06c-multifilter-envb.png) ![ENVW](images/06d-multifilter-envw.png)
+
+The choice is kept with the Part and in a MULTI preset.
+
+![MULTIFILTER's SETUP page](images/07-multifilter-setup.png)
+
+*Its SETUP page.*
+
+- The band runs from 20 Hz to 20 kHz. A side at its end of the range is skipped and costs nothing.
+- The filter is mono: a stereo sample is summed before it.
+- Its values are saved with the Part.
+- **On tracks 1-4 the filter runs on the DSP** (VOICE LINK): each voice is sent there before its filter
+  and gain, and the DSP filters and mixes them. That leaves the main processor free for more voices.
+  With the filter fully open nothing is sent: the voices are mixed as before. Tracks 5-8 filter on
+  the main processor.
+
 Details in [multi/README.md](multi/README.md#multifilter).
 
 ---
@@ -158,13 +193,45 @@ Presets live beside the samples, so they load the same in any project. The full 
 
 ## CPU load
 
-MULTI renders its voices on the Octatrack's main processor. A load guard keeps a heavy patch from
-stalling the audio: four voices always play; past that, when the load is high, a new note takes the
-quietest sounding voice instead of a free one, and at the limit voices fade out. **!** in ATK's cell
-means the guard acted in the last second. The AMP page's F cell shows the load in %.
+MULTI reads and mixes its voices on the Octatrack's main processor. A load guard keeps a heavy patch
+from stalling the audio:
+
+- Four voices always play.
+- Past about 40 % of an audio block, a new note takes the quietest sounding voice instead of a free
+  one; past 44 % voices in their release fade, the quietest first, one at a time; past 52 % every
+  voice but a track's first fades.
+- While the DSP carries a track's filter the limits are 46, 50 and 58 %: the main processor has less
+  to do per voice.
+- **!** in ATK's cell means the guard acted in the last second.
+
+**The F cell** on the AMP page is the load. Top: the last second's worst block, in %. Below: its
+average and the voices sounding on all MULTI tracks.
+
+**Turn F** to step the reading through each part of the work, a second's average in tenths of a %:
+**PRI** the first voice, **RND** reading the other voices' samples, **INT** their interpolation,
+**FLT** the filters, **MIX** gains and mixing, **ENV** the envelopes. Turn it back for the first
+reading. (The emulator has no timing, so the screenshots read 0.)
+
+![PRI](images/05b-amp-reading.png)
 
 What costs most: MULTIFILTER at 24 dB with both sides on, notes far from their file, stereo samples,
-and long releases under fast playing. The limits are in [multi/README.md](multi/README.md#cpu-load).
+and long releases under fast playing. Mono samples are cheapest: they are read and mixed once, not
+twice.
+
+---
+
+## Known issues
+
+- **A fast external arpeggio can freeze the unit.** Eight voices, a long AMP release and an arp from
+  a keyboard at about 170 BPM have frozen it. Each note's start costs most of a block; a shorter
+  release or fewer voices avoids it. Being worked on.
+- **An LFO aimed at FILTER moves the stock filter's values**, not MULTIFILTER's own knobs. LFO
+  destinations for MULTIFILTER are planned.
+- **The track's ARP at a high SPD plays one note** on a MULTI track.
+- **The sound stopped once** while playing, until a power-cycle. Cause unknown.
+- **One MULTI track at a time** gets the DSP filter, and only on tracks 1-4.
+- **The load reading** is drawn over a trig mode's box (CHROMATIC ...) when one is shown on the AMP
+  page.
 
 ---
 
@@ -197,10 +264,11 @@ with a trig or a lock.
 
 ## Adding it to your build
 
-1. Copy `multi/` and `midi-routing/` into an octabam checkout's `modules/` folder.
+1. Copy `multi/`, `midi-routing/` and `voicelink/` into an octabam checkout's `modules/` folder.
 2. Add [STEP VIEW](https://github.com/Slingdinger/octatrack-step-view) the same way. MULTI draws its
    SET box and its AMP and MULTIFILTER pages through STEP VIEW's page hook.
-3. Add `"MULTI"` and `"MIDI ROUTING"` to your remix's `modules=(...)`.
+3. Add `"MULTI"`, `"MIDI ROUTING"` and `"VOICE LINK"` to your remix's `modules=(...)`. MULTI sends
+   tracks 1-4's filtering to VOICE LINK by default, so it needs it in the build.
 4. Run `make modules` to check they don't clash with your other modules, then
    `make bus REMIX=<yours>`.
 
@@ -214,6 +282,8 @@ LOOPBACK, MIDI FOLLOW, 303 FOLLOW or CHORD SPREAD.
 | `multi/mf.c`, `mf.s`, `mf_generate.py` | The MULTI window, the pages, sets, presets and loading. |
 | `multi/mflt.c`, `mflt.s`, `mflt_generate.py` | MULTIFILTER and the load guard. |
 | `multi/manifest.py` | The octabam module declaration (hooks, pokes). |
+| `voicelink/voicelink.asm` | The DSP half: host commands $12 / $13 bring a block of voices into the DSP's Y memory; each voice is filtered and mixed into its track before the amp stage. |
+| `voicelink/manifest.py` | Its declaration: payload B, the DSP memory it claims. |
 | `midi-routing/rt.c`, `rt.s` | The router, the NOTE SETUP map and keys; `rt.c` compiled into `rt.s`. |
 | `midi-routing/manifest.py`, `brain.lock` | Its declaration and its BRAIN settings (per project). |
 | `images/` | The screenshots on this page, from octabam's Octatrack emulator. |
@@ -238,6 +308,14 @@ Edit the `.c`, then regenerate its `.s` (`m68k-elf-gcc`; the flags are in each `
   the CPU readout on the AMP page.
 - **Speed** — MULTIFILTER does the same work in about a quarter fewer instructions, and MULTI reads
   its extra voices' samples itself where the stock renderer's per-call setup isn't needed.
+- **Each voice its own speed** — the track runs at 1.0 and every voice is resampled at its own pitch;
+  mono samples read once; MULTIFILTER's coefficients worked out only when a value changes; no click
+  when a note starts with the filter filtering.
+- **VOICE LINK** — tracks 1-4's voices filtered and mixed on the DSP.
+- **The load reading** — stays on one reading and F steps it.
+- **The whole keyboard** — whole octaves past 12 semitones from a file; the note map rebuilt as files
+  load after power-up.
+- **ENV, ENVB, ENVW** — a click of F picks which edge the filter envelope moves.
 
 ---
 

@@ -53,6 +53,10 @@ static unsigned char mu_cs[8] = {255, 255, 255, 255, 255, 255, 255, 255};   /* t
 static unsigned char mu_cms[8], mu_croot[8];                              /* 1: a multisample; its own note */
 static char mu_cname[8][24];                                              /* its name's start, to see a reload */
 static unsigned char mu_mslot[8][128], mu_mptch[8][128];
+/* V1: a note more than 12 semitones from its nearest file: the whole octaves, as the voice's octave shift
+ * (multi.s .arm_key, mu_increment_shift), the rest in mu_mptch. The whole keyboard plays in tune; past
+ * the voice's speed limit (about two octaves up) mu_increment_shift drops an octave at a time. */
+static signed char mu_moct[8][128];
 
 static unsigned mu_slot_of(unsigned t) {
     unsigned part = U32(0x46c82456u) + 6322u * (U8(0x100b14cfu) & 3u);
@@ -91,16 +95,30 @@ void mu_prep(unsigned t, int force) {
             if (d < 0) d = -d;
             if (d < bd) { bd = d; slot = (int)q; rt = root[q]; }
         }
-        int off = n - rt;
-        if (off > 12) off = 12;
-        if (off < -12) off = -12;
+        int off = n - rt, oct = 0;
+        while (off > 12) { off -= 12; oct++; }
+        while (off < -12) { off += 12; oct--; }
         mu_mslot[t][n] = (unsigned char)slot;
+        mu_moct[t][n] = (signed char)oct;
         mu_mptch[t][n] = (unsigned char)(64 + 5 * off);
     }
 }
 
+/* V1: mu_prep for a note that did not come from the panel: forced when the count of FLEX slots holding
+ * a file has changed since the track's map was last checked. A note that arrived while the project was
+ * still loading its files at power-up built the map from the files loaded so far, and nothing rebuilt
+ * it (the track's own slot and file were the same): a key range missing until the set was reloaded. */
+static unsigned char mu_nfile[8];
+void mu_prep_n(unsigned t, int force) {
+    unsigned n = 0;
+    for (unsigned s = 0; s < 128; s++) if (U8(SETTINGS(s))) n++;
+    if (t <= 7 && mu_nfile[t] != n) { mu_nfile[t] = (unsigned char)n; force = 1; }
+    mu_prep(t, force);
+}
+
 /* owner: a panel chromatic key 0..135 (key 12 = the sample's own note) or 0x80 + a MIDI note.
- * 0: not a multisample (the POLY encoding stands); else 0x10000 | slot << 8 | PTCH byte. A table read
+ * 0: not a multisample (the POLY encoding stands); else 0x10000 | slot << 8 | PTCH byte, the octave
+ * shift (V1) in the top byte. A table read
  * only: safe in the frame interrupt. */
 unsigned mu_ms(unsigned t, unsigned owner) {
     if (t > 7) return 0;
@@ -113,7 +131,7 @@ unsigned mu_ms(unsigned t, unsigned owner) {
     if (n < 0) n = 0;
     if (n > 127) n = 127;
     mu_ds = mu_mslot[t][n]; mu_do = (signed char)(((int)mu_mptch[t][n] - 64) / 5);
-    return 0x10000u | (unsigned)mu_mslot[t][n] << 8 | mu_mptch[t][n];
+    return 0x10000u | (unsigned)(unsigned char)mu_moct[t][n] << 24 | (unsigned)mu_mslot[t][n] << 8 | mu_mptch[t][n];
 }
 
 /* MIDI ROUTING's adapter: a note on / off on MULTI track t as a MIDI note's owner (0x80 + n, n 8..126,
@@ -122,7 +140,7 @@ extern void mu_press(unsigned t, unsigned owner);
 extern void mu_release(unsigned t, unsigned owner);
 int mu_note(unsigned t, unsigned n, int on) {
     if (t > 7 || n < 8 || n > 126) return 0;
-    if (on) mu_prep(t, 0);
+    if (on) mu_prep_n(t, 0);
     if (on) mu_press(t, 0x80u + n); else mu_release(t, 0x80u + n);
     return 1;
 }
@@ -131,7 +149,7 @@ int mu_note(unsigned t, unsigned n, int on) {
  * stock MIDI map's, 84 = the sample's own pitch, so C4 = 60 is moved up two octaves). */
 int mu_is_ms(unsigned t) {
     if (t > 7) return 0;
-    mu_prep(t, 0);
+    mu_prep_n(t, 0);
     return mu_cms[t] ? 1 : mf_is_sc(t);   /* 245: a single cycle too (the asm in multi.s) */
 }
 
@@ -277,8 +295,9 @@ void mu_amp_ui(void) {
 /* After the frame builder's copy (0x4000cb9a): a MULTI track's DSP record shows the DSP no envelope of
  * its own and full XVOL (the slot is MULTI's REL). rec = 0x80000110 + ping + 0x40 t: +0 ATK, +2 HOLD,
  * +4 REL, +0xa XVOL, value << 8. */
+extern unsigned char mu_pidx;                 /* S9: the Part's index, read once a frame (mu_dsp_hook, multi.s) */
 void mu_dsp_amp(unsigned ping) {
-    unsigned part = U32(0x46c82456u) + 6322u * (U8(0x100b14cfu) & 3u);
+    unsigned part = U32(0x46c82456u) + 6322u * (mu_pidx & 3u);
     for (unsigned t = 0; t < 8; t++) {
         if (U8(part + 0x8eda2u + t) != 5u) continue;
         volatile unsigned short *r = (volatile unsigned short *)(0x80000110u + ping + 0x40u * t);

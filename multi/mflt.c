@@ -23,19 +23,26 @@
 #define DATA __attribute__((section(".data")))
 typedef unsigned int u32;
 typedef unsigned char u8;
+typedef unsigned short u16;
 
-#define PART() (U32(0x46c82456u) + 6322u * (U8(0x100b14cfu) & 3u))
+/* S9: the Part's index from mu_pidx (multi.s: read once a frame in mu_dsp_hook), not from 0x100b14cf
+ * (the settings memory, CS1, not cached: a slow read) every time. mu_pcs1 0 reads it. */
+extern u8 mu_pidx, mu_pcs1;
+#define PART() (U32(0x46c82456u) + 6322u * ((mu_pcs1 ? mu_pidx : U8(0x100b14cfu)) & 3u))
 #define LANE(t, k) U8(0x80000810u + 72u * (t) + (k))
 #define FX1_FILTER 4u
 
 enum { E_OFF, E_ATK, E_DEC, E_SUS, E_REL };
 extern unsigned char mu_env_st[64], mu_env_fast[64];
+extern unsigned mu_env_lvl[64];                 /* each voice's envelope level, Q16 (multi.s) */
 
 /* per track: ATK, QHP, QLP, SHP, SLP (slopes: 0 12 dB, else 24 dB), KEYT, VEL */
 enum { X_ATK, X_QHP, X_QLP, X_SHP, X_SLP, X_KEYT, X_VEL, X_N };
 u8 mflt_ext[8][8] DATA = {{0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}};
 
 struct mflt_par { u8 on, atk, dec, sus, rel, base, width, depth, qhp, qlp, shp, slp, keyt, vel;
+                  u8 hp_ok, lp_ok, any;                    /* R5: an edge that can act; either */
+                  u8 envm;                                 /* V2: what ENV moves: 0 both edges, 1 BASE's, 2 the top one */
                   u32 s_atk, s_dec, s_rel, susv;          /* Q10: once a chunk: the envelope's steps, */
                   int dep, ph0, pl0; };                   /* the depth, the band's edges before ENV / KEYT */
 static struct mflt_par par[8] DATA;
@@ -58,24 +65,56 @@ static u32 sc_sig[64][2] DATA;
  * (mflt_begin / mflt_end around each track's render in mu_call). The guards, the voice cap and the AMP
  * page's CPU readout all read it. Per voice with MULTIFILTER on: the primary ~8 %, an extension ~13 %;
  * the OS's own work is ~38 %, so a fifth filtered voice is the freeze. */
-#define MU_TSOFT 1802u                         /* releasing voices fade past ~44 % */
-#define MU_THARD 2130u                         /* any extension past ~52 % */
+/* S2: the three limits are cells (mu_lim: cap, soft, hard), so a host changes them on a unit (POKE) */
+u16 mu_lim[4] DATA = { 1640u, 1802u, 2130u, 0u };
+/* U5: the limits while a track's filter runs on the DSP (VOICE LINK): 46 / 50 / 58 %. The figure they are
+ * compared with holds about 15 % that is not MULTI's (the transfer chain's handlers and stock's DELAY
+ * routine interrupt the render every frame), and with the filter off the ColdFire a frame at these
+ * limits ends where one at 40 / 44 / 52 % did with the filter on it. On Zach's unit (28 Nov) runs of
+ * eight notes lost one or two voices to the cap at 40 % and none at 46 %, with the frames no later.
+ * vl_live: chunks since a voice's slot was written for the DSP (8 = just now, 0 = none lately). */
+u16 mu_lim2[4] DATA = { 1884u, 2048u, 2376u, 0u };
+static u8 vl_live DATA;
+#define MU_LIM(i) ((u32)(vl_live ? mu_lim2[i] : mu_lim[i]))
+#define MU_TSOFT MU_LIM(1)                     /* releasing voices fade past ~44 % */
+#define MU_THARD MU_LIM(2)                     /* any extension past ~52 % */
 static u32 mu_t0 DATA, mu_sum DATA;            /* this track's start; the chunk's finished tracks */
 u32 mflt_chunk DATA, mflt_gseen[8] DATA;       /* chunks rendered; the render guard's last fade */
 u32 mflt_elshow DATA;                          /* the peak of the last second, for the AMP page */
 static u32 mflt_elpk DATA, mflt_pkn DATA;
-static u32 mflt_elnow DATA, mflt_ellast DATA;
+static u32 mflt_elnow DATA, mflt_ellast DATA, mflt_elavg DATA;
 /* The voice cap. The renderer runs in the frame interrupt (362.8 us a 16-sample frame). A new note
- * takes a free voice while the last chunk's MULTI work was under MU_TCAP, or while fewer than
- * MU_TCAP_MIN voices sound on all MULTI tracks; else it takes the quietest sounding one (declicked),
- * so the load stops growing at the note, not mid-sound. Past MU_THARD it always takes the quietest. */
-#define MU_TCAP 1640u                          /* ~40 % of a chunk */
+ * takes a free voice while MULTI's work was under MU_TCAP, or while fewer than MU_TCAP_MIN voices
+ * sound on all MULTI tracks; else it takes the quietest sounding one (declicked), so the load stops
+ * growing at the note, not mid-sound. The work is the chunks' running average (mflt_elavg, a quarter
+ * of each chunk's difference: about four chunks). R7: before, the last chunk alone, and the chunk
+ * before a chord's later notes holds the earlier notes' starts (a stock render for each new record),
+ * so the cap took voices from a chord the steady load had room for. One chunk past MU_THARD still
+ * takes the quietest at once. */
+#define MU_TCAP MU_LIM(0)                      /* ~40 % of a chunk */
+/* U7: how late the frame interrupt is running, the thing a freeze is made of. mu_late: the lateness of
+ * this frame's entry in DMA timer 3 counts (47,891 a frame), summed from the gaps between entries
+ * (REMOTE's trace): a gap over a frame's length adds, one under it takes away, never below 0. On Zach's unit
+ * (U5, 28 Nov 2026) an arpeggio with chords over it, eight voices, froze twice: MULTI's work reached
+ * 57 % of a chunk, a frame ended at 101.8 %, several note starts in a row each made the next entry
+ * later, and stock's last transfer to the DSP never finished (the frame interrupt stays masked until
+ * it does: the output loops). The limits above look at MULTI's own work in the chunk before; this
+ * looks at the frame itself. Past mu_latelim[0] (15 % of a frame) a new note takes the quietest voice
+ * and releasing voices fade; past mu_latelim[1] (22 %) every extension fades, as past MU_THARD. The DSP
+ * stops taking stock's blocks at about 150 us (41 %) late with stock's chain; VOICE LINK's block makes
+ * the chain up to 41 us longer. */
+u32 mu_late DATA, mu_latemax DATA;
+static u32 lt_acc DATA, lt_per DATA;
+u32 mu_latelim[2] DATA = { 0x7fffffffu, 0x7fffffffu };   /* V1: off (see mflt_begin) */
 #define MU_TCAP_MIN 4u
+static u32 mu_hcap DATA;                       /* S2: the cap's yeses, for the history */
 u32 mflt_cap(u32 t) {
-    if (t > 7 || mflt_ellast <= MU_TCAP) return 0;
-    if (mflt_ellast > MU_THARD) return 1;
+    if (t > 7) return 0;
+    if (mflt_ellast > MU_THARD || mu_late > mu_latelim[0]) { mu_hcap++; return 1; }
+    if (mflt_elavg <= MU_TCAP) return 0;
     u32 n = 0;
     for (u32 x = 0; x < 64; x++) if (mu_env_st[x] != E_OFF) n++;
+    if (n >= MU_TCAP_MIN) mu_hcap++;
     return n >= MU_TCAP_MIN;
 }
 /* Q9 timing build: DTCN0 counts by phase over all MULTI tracks (multi.s TBEG / TEND), a second's sum
@@ -83,13 +122,69 @@ u32 mflt_cap(u32 t) {
  * render), 2 ENV (envelope steps), 3 REXT (.render_ext), 4 RND (its stock renders), 5 FLT (mflt_run),
  * 6 MIX (gain and mix), 7 voice-chunks (a count). */
 u32 mt_ts[8] DATA, mt_acc[8] DATA, mt_show[8] DATA;
+/* S6: sixteen more over the parts of an extension's chunk (multi.s PBEG / PEND), the same second */
+u32 mp_ts[16] DATA, mp_acc[16] DATA, mp_show[16] DATA;
 static u32 mt_win DATA;
+/* S1: the phases are timed only while the AMP page's F cell shows one (mt_on, set by mf.c): about a
+ * dozen timer reads a voice otherwise spent for nothing. The cell's first reading needs none of them:
+ * the second's peak (mflt_elshow) and average (mflt_avshow) of the load the guards measure. */
+u8 mt_on DATA;
+u32 mflt_avshow DATA;
+static u32 mflt_avsum DATA;
 static u32 tg_last DATA;
+/* S2: a second's figures kept for a host (REMOTE's PEEK over USB), the last 128 seconds: record
+ * mu_hist.head & 127 is being written next. pk / av: MULTI's own work, worst chunk and average (DTCN0
+ * counts, 4096 a chunk). With REMOTE's trace of the frame interrupt's entries (DMA timer 3, 132 MHz,
+ * 47,891 a frame; halved here): ivmax the longest gap between two entries and late the gaps over
+ * 1.05 frames (the frame before overran); flmax / flav the time from the entry to the end of MULTI's
+ * render, fbav to its start. vmax voices in a chunk, notes pressed, capyes notes the cap answered yes
+ * to, cuts sounding voices overwritten, ghard / gsoft the render guard's fades, pkv / pkn the voices
+ * and the notes pressed in the worst chunk. */
+struct mu_hrec { u32 sec; u16 pk, av, ivmax, late; u8 vmax, notes, capyes, cuts, ghard, gsoft, timed, pkv;
+                 u16 flmax, flav, fbav; u8 pkn, x0; u32 x1; };
+struct mu_hist_t { u32 magic, head; struct mu_hrec r[128]; };
+struct mu_hist_t mu_hist DATA;
+static u32 h_sec DATA, h_ivmax DATA, h_late DATA, h_vmax DATA, h_notes DATA, h_cuts DATA;
+static u32 h_gh DATA, h_gs DATA, h_vn DATA, h_pkel DATA, h_pkv DATA, h_pkn DATA, h_cn DATA, h_pn DATA;
+static u32 h_flmax DATA, h_flsum DATA, h_fbsum DATA, h_st DATA, h_fb DATA, h_fl DATA;
+extern u32 RMT_TRACE[];                        /* {count, 0, 512 x {pc, stamp}}; address 0 without REMOTE */
+#define DTCN3 (*(volatile u32 *)0xfc07c00cu)
+static u32 *h_trace(void) {
+    u32 a = (u32)RMT_TRACE;
+    __asm__("" : "+d"(a));                     /* the linker's value, not the compiler's guess */
+    return (u32 *)a;
+}
+static u32 sat16(u32 v) { return v > 65535u ? 65535u : v; }
+u8 mflt_on[8] DATA;
 
 static u32 env_step(u32 v);
+/* S7: the parameters are a function of fourteen bytes (FX1's type, thirteen of the track's lane), and
+ * working them out cost about 10 us a chunk on the unit (three env_steps, four divides): now only when
+ * one of the bytes changed. mu_fillc 0 works them out every chunk. */
+u8 mu_fillc DATA = 1;
+u32 mu_fill_n DATA;
+static u32 fill_sig[8][4] DATA;
+static unsigned short par_ver[8] DATA;           /* U3: counts mflt_fill's refills of a track's values */
 static void mflt_fill(u32 t) {
     struct mflt_par *p = &par[t];
-    p->on = U8(PART() + 0x8ed80u + t) == FX1_FILTER;
+    u32 on = U8(PART() + 0x8ed80u + t) == FX1_FILTER;
+    u32 s0 = (u32)LANE(t, 18) << 24 | (u32)LANE(t, 19) << 16 | (u32)LANE(t, 20) << 8 | LANE(t, 21);
+    u32 s1 = (u32)LANE(t, 22) << 24 | (u32)LANE(t, 23) << 16 | (u32)LANE(t, 0x25) << 8 | LANE(t, 50);
+    u32 s2 = (u32)LANE(t, 51) << 24 | (u32)LANE(t, 52) << 16 | (u32)LANE(t, 53) << 8 | LANE(t, 54);
+    /* V2: what the envelope moves, a click of F on MULTIFILTER's page (mf.c): the Part's FLEX TSTR byte
+     * (PLAYBACK SETUP's block, slot 4), which MULTI never plays (mu_config_tstr holds the live TSTR
+     * off) and whose knob is blank on a MULTI track, as ATK is in TSNS beside it: 2 BASE alone, 3 WDTH
+     * alone, anything else (stock's OFF and AUTO) both, as before V2. Saved with the Part and in a
+     * MULTI preset (its SRC2 block). */
+    u32 em = U8(PART() + 0x8ed80u + 0x1dau + 30u * t + 6u + 4u);
+    em = em == 2u ? 1u : em == 3u ? 2u : 0u;
+    u32 s3 = 0x10000u | em << 20 | (u32)LANE(t, 55) << 8 | on;
+    u32 *g = fill_sig[t];
+    if (mu_fillc && g[0] == s0 && g[1] == s1 && g[2] == s2 && g[3] == s3) { mflt_on[t] = p->any; return; }
+    g[0] = s0; g[1] = s1; g[2] = s2; g[3] = s3;
+    mu_fill_n++;
+    par_ver[t]++;
+    p->on = on;
     p->dec = LANE(t, 18) & 127u; p->sus = LANE(t, 19) & 127u; p->rel = LANE(t, 20) & 127u;
     p->base = LANE(t, 21) & 127u; p->width = LANE(t, 22) & 127u; p->depth = LANE(t, 23) & 127u;
     /* 255: FX1's SETUP bytes (lane 50..55: VEL, HPQ, LPQ, HP slope, LP slope, KEYT) and ATK in the
@@ -103,14 +198,42 @@ static void mflt_fill(u32 t) {
     p->dep = dep > 64 ? 64 : dep < -64 ? -64 : dep;
     p->ph0 = (int)p->base * 640 / 127;
     p->pl0 = ((int)p->base + (int)p->width) * 640 / 127;
+    /* R5: an edge at the end of its knob with no envelope depth is off, whatever key tracking adds:
+     * BASE 0 is no highpass, BASE + WDTH 127 no lowpass. (With KEYT 64 every note off C4 ran a stage
+     * there: a highpass at 20-80 Hz under high notes, a lowpass at 5-10 kHz over low ones, on every
+     * voice of a filter left open.) A filter with no edge costs the track nothing: multi.s mixes its
+     * voices in one pass (mflt_on), in stereo. */
+    p->envm = (u8)em;
+    p->hp_ok = !(p->base == 0 && (em == 2u || p->dep == 0));
+    p->lp_ok = !((u32)p->base + (u32)p->width >= 127u && (em == 1u || p->dep == 0));
+    p->any = p->on && (p->hp_ok || p->lp_ok);
+    mflt_on[t] = p->any;
 }
 
 /* A new primary on track t (owner: its key, 0xff none); the old one moved to extension slot e (0..6),
  * 255 none. Called with mu_env_press's arguments, after it. */
 static u8 mu_trig[8] DATA;
+/* U2, VOICE LINK stage 3: the filter and the gain of a MULTI track's voices run on the DSP (multi.s,
+ * modules/voicelink). vl_ctl: where mflt_run writes a voice's slot for the DSP (its flags at word 0, its
+ * stages' coefficients from word 20; the uncached alias of the block being built) in place of running
+ * the stages here; 0: here. vl_flag: what the next slot written for a voice must tell the DSP about its
+ * filter memory (1: take slot 0's first, 2: clear it): a new note's bookkeeping, mflt_press. */
+unsigned short *vl_ctl DATA;
+u8 vl_flag[64] DATA;
+u8 vl_wrote DATA;                              /* mflt_run has a slot for the voice (multi.s clears it) */
+/* U3: the slot's flags go back to multi.s in vl_fw (it writes them with the gains, one long), and the
+ * coefficients are written only in a chunk that changed them, with flag $200 (the DSP keeps a copy a
+ * slot). A voice whose slot was not written in the frame before (vl_fc counts frames, vl_seen the
+ * voice's last) gets them again whatever changed. vl_last: the flags of the voice's last slot, without
+ * the one-chunk ones; fk_ver / fk_inc what they were made from (par_ver counts mflt_fill's refills). */
+unsigned short vl_fw DATA;
+static u32 vl_fc DATA, vl_seen[64] DATA, fk_inc[64] DATA;
+static unsigned short vl_last[64] DATA, fk_ver[64] DATA;
+static u8 vl_fid DATA;
 void mflt_press(u32 t, u32 owner, u32 e) {
     if (t > 7) return;
     mu_trig[t] = 1;                              /* 261: the next chunk's jump is declicked */
+    h_notes++; h_cn++;
     u32 b = t * 8u;
     if (e < 7u) {
         u32 x = b + 1u + e;
@@ -118,6 +241,9 @@ void mflt_press(u32 t, u32 owner, u32 e) {
         sc_key[x] = 0; sc_sig[x][0] = sc_sig[x][1] = 0; kt_key[x] = 0;
         int *s = &fs[b][0][0][0], *d = &fs[x][0][0][0];
         for (u32 i = 0; i < 16; i++) d[i] = s[i];
+        /* the DSP's copy of that memory moves with it; a primary that never reached the DSP (a second
+         * note in the same chunk) has none to take: its slot's is cleared */
+        vl_flag[x] = (vl_flag[b] & 2u) ? 2u : 1u;
     }
     int n = 60;                                  /* the note for KEYT: a MIDI note, else a panel key */
     if (owner >= 0x88u && owner < 0xffu) n = (int)owner - 0x80;    /* MIDI: 0x80 + note (8..126) */
@@ -128,6 +254,7 @@ void mflt_press(u32 t, u32 owner, u32 e) {
     fe_lvl[b] = 0; fe_st[b] = E_ATK; sc_key[b] = 0; sc_sig[b][0] = sc_sig[b][1] = 0; kt_key[b] = 0;
     int *s = &fs[b][0][0][0];
     for (u32 i = 0; i < 16; i++) s[i] = 0;
+    vl_flag[b] = 2u;
 }
 
 static u32 env_step(u32 v) {                     /* MULTI ADSR's curve: 0.3 v^2 + 1 ms over the range */
@@ -136,11 +263,14 @@ static u32 env_step(u32 v) {                     /* MULTI ADSR's curve: 0.3 v^2 
     return 65536u / chunks + 1u;
 }
 
+extern u32 mu_g0;
 static u32 fenv(u32 t, u32 x) {
     const struct mflt_par *p = &par[t];
     u32 l = fe_lvl[x], sus = p->susv;
     u8 a = mu_env_st[x];
-    if (a == E_OFF) { fe_st[x] = E_OFF; fe_lvl[x] = 0; return 0; }
+    /* S0: a voice whose envelope just reached 0 still plays the chunk that ramps down to it (mu_g0,
+     * multi.s): its filter stays where it was for that chunk */
+    if (a == E_OFF) { u32 l0 = fe_lvl[x]; fe_st[x] = E_OFF; fe_lvl[x] = 0; return mu_g0 ? l0 : 0; }
     if (a == E_REL && fe_st[x] != E_REL && fe_st[x] != E_OFF) fe_st[x] = E_REL;
     switch (fe_st[x]) {
     case E_ATK: {
@@ -381,18 +511,348 @@ __asm__(
 "	rts\n"
 );
 
+/* S7: what single operations cost on the unit, timed where MULTI runs (inside the frame interrupt, at
+ * the chunk's first MULTI track). mu_bench 1: one test a chunk in turn, its DTCN0 counts summed in
+ * mb_sum and its runs counted in mb_n (bench/opbench.py reads them). Tests 0..13 are 256 passes of a
+ * loop (mu_bench_loop): 0 the empty loop, 1 one mac.l, 2 two mac.l to two accumulators, 3 mac.l and
+ * movclr.l, 4 two mac.l to one accumulator and movclr.l, 5 muls.l, 6 muls.w, 7 a load from cached
+ * SDRAM, 8 a store to it, 9 a load from the on-chip SRAM, 10 lea then a load through it, 11 bsr and
+ * rts, 12 movclr.l alone, 13 three mac.l to three accumulators and three movclr.l. Tests 14..17 are
+ * one call of mflt_stages over 16 frames: 14 one lowpass stage, 15 one highpass stage, 16 a 12 dB
+ * highpass and a 24 dB lowpass (three stages), 17 a 24 dB lowpass (two). */
+u8 mu_bench DATA;
+u32 mb_sum[40] DATA, mb_n[40] DATA;
+u32 mb_cell[4] DATA;
+static u32 mb_next DATA;
+static int mb_buf[32] DATA, mb_st[8] DATA;
+static u32 mb_data[132] DATA;
+u32 mu_bench_blk(void);
+u32 mu_bench_dat(u32 *p);
+u32 mu_bench_rd(u32 addr);
+static struct stage mb_c[4] DATA;
+u32 mu_bench_loop(u32 test, u32 *cell);
+__asm__(
+"	.text\n"
+"	.macro MB_HEAD n\n"
+"	cmpi.l #\\n,%d7\n"
+"	bne.w 8f\n"
+"	move.l 0xfc07000c,%d5\n"
+"7:\n"
+"	.endm\n"
+"	.macro MB_TAIL\n"
+"	subq.l #1,%d6\n"
+"	bne.w 7b\n"
+"	bra.w 9f\n"
+"8:\n"
+"	.endm\n"
+"	.align 2\n"
+"	.global mu_bench_loop\n"
+"mu_bench_loop:\n"
+"	lea -48(%sp),%sp\n"
+"	movem.l %d2-%d7/%a2-%a6,(%sp)\n"
+"	move.l %macsr,%d0\n"
+"	move.l %d0,44(%sp)\n"
+"	move.l #0xa0,%d0\n"
+"	move.l %d0,%macsr\n"
+"	movclr.l %acc0,%d0\n"
+"	movclr.l %acc1,%d0\n"
+"	movclr.l %acc2,%d0\n"
+"	move.l 52(%sp),%d7\n"
+"	movea.l 56(%sp),%a0\n"
+"	lea 0x80000000,%a1\n"
+"	move.l #0x12345679,%d1\n"
+"	move.l #0x23456789,%d2\n"
+"	moveq #0,%d3\n"
+"	moveq #3,%d0\n"
+"	move.l #256,%d6\n"
+"	moveq #0,%d5\n"
+"	MB_HEAD 0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 1\n"
+"	mac.l %d1,%d2,%acc0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 2\n"
+"	mac.l %d1,%d2,%acc0\n"
+"	mac.l %d1,%d2,%acc1\n"
+"	MB_TAIL\n"
+"	MB_HEAD 3\n"
+"	mac.l %d1,%d2,%acc0\n"
+"	movclr.l %acc0,%d0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 4\n"
+"	mac.l %d1,%d2,%acc0\n"
+"	mac.l %d1,%d2,%acc0\n"
+"	movclr.l %acc0,%d0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 5\n"
+"	muls.l %d2,%d0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 6\n"
+"	muls.w %d2,%d0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 7\n"
+"	move.l (%a0),%d0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 8\n"
+"	move.l %d0,(%a0)\n"
+"	MB_TAIL\n"
+"	MB_HEAD 9\n"
+"	move.l (%a1),%d0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 10\n"
+"	lea (%a0,%d3.l),%a2\n"
+"	move.l (%a2),%d0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 11\n"
+"	bsr.w 6f\n"
+"	MB_TAIL\n"
+"	MB_HEAD 12\n"
+"	movclr.l %acc0,%d0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 13\n"
+"	mac.l %d1,%d2,%acc0\n"
+"	mac.l %d1,%d2,%acc1\n"
+"	mac.l %d1,%d2,%acc2\n"
+"	movclr.l %acc0,%d0\n"
+"	movclr.l %acc1,%d3\n"
+"	movclr.l %acc2,%d4\n"
+"	MB_TAIL\n"
+"	MB_HEAD 18\n"
+"	tst.b mb_cell\n"
+"	MB_TAIL\n"
+"	MB_HEAD 19\n"
+"	addq.l #1,mb_cell+4\n"
+"	MB_TAIL\n"
+"	MB_HEAD 20\n"
+"	lea -36(%sp),%sp\n"
+"	movem.l %d2-%d7/%a2-%a4,(%sp)\n"
+"	movem.l (%sp),%d2-%d7/%a2-%a4\n"
+"	lea 36(%sp),%sp\n"
+"	MB_TAIL\n"
+"	MB_HEAD 21\n"
+"	lea mb_cell,%a2\n"
+"	move.l (%a2,%d3.l*4),%d0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 22\n"
+"	mulu.l %d2,%d0\n"
+"	MB_TAIL\n"
+"	MB_HEAD 23\n"
+"	jsr mu_bench_ret\n"
+"	MB_TAIL\n"
+"	moveq #0,%d0\n"
+"	bra.w 5f\n"
+"6:	rts\n"
+"	.global mu_bench_ret\n"
+"mu_bench_ret:\n"
+"	rts\n"
+"9:	move.l 0xfc07000c,%d0\n"
+"	sub.l %d5,%d0\n"
+"5:	move.l %d0,%d5\n"
+"	movclr.l %acc0,%d0\n"
+"	movclr.l %acc1,%d0\n"
+"	movclr.l %acc2,%d0\n"
+"	move.l 44(%sp),%d0\n"
+"	move.l %d0,%macsr\n"
+"	move.l %d5,%d0\n"
+"	movem.l (%sp),%d2-%d7/%a2-%a6\n"
+"	lea 48(%sp),%sp\n"
+"	rts\n"
+/* 512 bytes of straight-line code (32 lines of the instruction cache), run once: DTCN0 counts */
+"	.align 4\n"
+"	.global mu_bench_blk\n"
+"mu_bench_blk:\n"
+"	move.l 0xfc07000c,%d1\n"
+"	moveq #0,%d0\n"
+"	.rept 256\n"
+"	addq.l #1,%d0\n"
+"	.endr\n"
+"	move.l 0xfc07000c,%d0\n"
+"	sub.l %d1,%d0\n"
+"	rts\n"
+/* S9: four byte reads of one address: DTCN0 counts */
+"	.global mu_bench_rd\n"
+"mu_bench_rd:\n"
+"	movea.l 4(%sp),%a0\n"
+"	move.l 0xfc07000c,%d1\n"
+"	tst.b (%a0)\n"
+"	tst.b (%a0)\n"
+"	tst.b (%a0)\n"
+"	tst.b (%a0)\n"
+"	move.l 0xfc07000c,%d0\n"
+"	sub.l %d1,%d0\n"
+"	rts\n"
+/* a read of each of 33 lines of a buffer: DTCN0 counts */
+"	.global mu_bench_dat\n"
+"mu_bench_dat:\n"
+"	movea.l 4(%sp),%a0\n"
+"	moveq #33,%d0\n"
+"	move.l 0xfc07000c,%d1\n"
+"1:	tst.l (%a0)\n"
+"	lea 16(%a0),%a0\n"
+"	subq.l #1,%d0\n"
+"	bne.s 1b\n"
+"	move.l 0xfc07000c,%d0\n"
+"	sub.l %d1,%d0\n"
+"	rts\n"
+);
+/* S8: is MULTI's code still in the instruction cache a frame later, and its data in the data cache?
+ * The block of code and the buffer, each timed once and at once again: the first less the second is
+ * what bringing them back cost. Slots 24..27 with the other tests (once in 26 chunks, 9 ms apart),
+ * 28..31 with mu_bench 2 (every chunk, a frame apart). */
+static void mb_blocks(u32 at) {
+    u32 a = mu_bench_blk(), b = mu_bench_blk();
+    u32 c = mu_bench_dat(mb_data), d = mu_bench_dat(mb_data);
+    mb_sum[at] += a; mb_sum[at + 1u] += b; mb_sum[at + 2u] += c; mb_sum[at + 3u] += d;
+    mb_n[at]++; mb_n[at + 1u]++; mb_n[at + 2u]++; mb_n[at + 3u]++;
+}
+static void mb_step(void) {
+    if (mu_bench == 2u) { mb_blocks(28u); return; }
+    u32 k = mb_next; mb_next = k + 1u >= 26u ? 0u : k + 1u;
+    u32 d;
+    if (k == 24u) { mb_blocks(24u); return; }
+    if (k == 25u) {                      /* S9: four reads each of the Part's index (CS1), a slot's settings (CS1), SDRAM */
+        mb_sum[32] += mu_bench_rd(0x100b14cfu); mb_sum[33] += mu_bench_rd(0x100b1614u); mb_sum[34] += mu_bench_rd(0x46c82456u);
+        mb_n[32]++; mb_n[33]++; mb_n[34]++;
+        return;
+    }
+    if (k < 14u || k >= 18u) d = mu_bench_loop(k, mb_cell);
+    else {
+        static const u32 plan[4] = {0x80u | 6u << 2 | 2u,                                   /* LP, first and last */
+                                    0x80u | 7u << 2 | 0u,                                   /* HP, first and last */
+                                    (0x80u | 3u << 2 | 0u) | (0x80u | 0u << 2 | 2u) << 8 | (0x80u | 4u << 2 | 3u) << 16,
+                                    (0x80u | 2u << 2 | 2u) | (0x80u | 4u << 2 | 3u) << 8};
+        if (!mb_c[0].a1) { coef(&mb_c[0], 9000u, 92682u); coef(&mb_c[1], 9000u, 50135u);
+                           coef(&mb_c[2], 20000u, 121110u); coef(&mb_c[3], 20000u, 50135u); }
+        for (u32 i = 0; i < 32; i++) mb_buf[i] = (int)((i * 0x9e3779b1u) & 0x3fff0000u) - 0x20000000;
+        u32 t0 = DTCN0;
+        mflt_stages(mb_buf, 16, mb_st, mb_c, plan[k - 14u]);
+        d = DTCN0 - t0;
+    }
+    mb_sum[k] += d; mb_n[k]++;
+}
+
+/* S8: the frame a note starts in. mu_voice_trigger (multi.s) stamps DMA timer 3 at its entry and at its
+ * end (mu_tg_t) and sets mu_tg_new; the chunk's opening here keeps, for the last 32 notes: the time from
+ * the frame interrupt's entry to the trigger's entry (what stock did before its voice initializer), the
+ * trigger's own time (MULTI's handoff), the time from the interrupt's entry to MULTI's start, MULTI's
+ * work in the chunk before (DTCN0), and, a chunk later, MULTI's work in the note's chunk (DTCN0) and
+ * the frame's time at MULTI's end. Timer 3 counts, 132 MHz, 47,891 a frame. */
+struct mu_tgrec { int pre; u32 own, tomulti, before, work, end; };
+struct mu_tgrec mu_tg[32] DATA;
+/* S9: with the timers on (mt_on), what each phase and probe took in the note's own chunk: the sums'
+ * change over that chunk, for the last 8 notes (mu_tgp, record mu_tgp_n & 7 next). */
+struct mu_tgprof { u32 t[8], p[16]; };
+struct mu_tgprof mu_tgp[8] DATA;
+u32 mu_tgp_n DATA;
+static u32 tp_t[8] DATA, tp_p[16] DATA;
+static u8 tp_live DATA;
+u32 mu_tg_n DATA;
+u32 mu_tg_t[2] DATA;
+u8 mu_tg_new DATA;
+static u8 tg_pend DATA;
+
 /* MULTI's render of track t starts (mu_call, before the primary's render). DTCN0 runs at 11.2896 MHz
  * (256 fs): a render chunk (16 samples) is 4096 counts. The chunk's first MULTI track opens the chunk:
  * the load of the one before for mflt_cap, the second's peak and phase sums for the AMP page. */
+u32 mu_twice DATA;                             /* U7: calls of mu_call beyond a frame's first, counted (a note's frame) */
 void mflt_begin(u32 t) {
     if (t <= tg_last) {
         mflt_chunk++;
+        if (vl_live) vl_live--;
+        /* U7: over the soft limit in the chunk before, or the frame running late: one releasing voice
+         * fades, the quietest of all MULTI tracks; the next chunk takes the next if it is still over.
+         * Release tails are shortened from their quiet end, and no note is singled out. */
+        if (mflt_elnow > MU_TSOFT || mu_late > mu_latelim[0]) {
+            u32 best = 64u, bl = 0xffffffffu;
+            for (u32 x = 0; x < 64u; x++)
+                if (mu_env_st[x] == E_REL && !mu_env_fast[x] && mu_env_lvl[x] < bl) { bl = mu_env_lvl[x]; best = x; }
+            if (best < 64u) { mu_env_fast[best] = 1; h_gs++; mflt_gseen[best >> 3] = mflt_chunk; }
+        }
+        if (mu_bench) mb_step();
         if (++mt_win >= 2756u) {                         /* a second's phase sums */
             mt_win = 0;
             for (u32 i = 0; i < 8; i++) { mt_show[i] = mt_acc[i]; mt_acc[i] = 0; }
+            for (u32 i = 0; i < 16; i++) { mp_show[i] = mp_acc[i]; mp_acc[i] = 0; }
+            tp_live = 0;
         }
-        if (++mflt_pkn >= 2756u) { mflt_pkn = 0; mflt_elshow = mflt_elpk; mflt_elpk = 0; }
-        mflt_ellast = mflt_elnow; mflt_elnow = 0; mu_sum = 0;
+        mflt_avsum += mflt_elnow;
+        if (tg_pend) {
+            struct mu_tgrec *g = &mu_tg[(mu_tg_n - 1u) & 31u];
+            g->work = mflt_elnow; g->end = h_fl; tg_pend = 0;
+            if (tp_live) {
+                struct mu_tgprof *q = &mu_tgp[mu_tgp_n & 7u];
+                for (u32 i = 0; i < 8; i++) q->t[i] = mt_acc[i] - tp_t[i];
+                for (u32 i = 0; i < 16; i++) q->p[i] = mp_acc[i] - tp_p[i];
+                mu_tgp_n++; tp_live = 0;
+            }
+        }
+        /* S2: the chunk that just ended, for the history */
+        if (h_vn > h_vmax) h_vmax = h_vn;
+        if (mflt_elnow >= h_pkel) { h_pkel = mflt_elnow; h_pkv = h_vn; h_pkn = h_pn; }
+        h_vn = 0; h_pn = h_cn; h_cn = 0;
+        h_flsum += h_fl >> 4; h_fl = 0;
+        u32 *tr = h_trace();
+        if (tr) {
+            u32 st = tr[2u + 2u * ((tr[0] - 1u) & 511u) + 1u];
+            if (h_st) {
+                u32 d = st - h_st;
+                if (d > h_ivmax) h_ivmax = d;
+                if (d > 50286u) h_late++;
+                /* U7: this entry's lateness, against the frame's own length: the mean of the gaps
+                 * (lt_per, 1/256 counts, about 256 frames), since the audio clock that makes the frame
+                 * interrupt and the CPU's timer are two crystals and a nominal 47,891 would drift. A gap
+                 * of 0 is the frame's second call of mu_call; one far from a frame is MULTI's silence
+                 * between renders. */
+                if (!d) mu_twice++;
+                /* V1: the sum leaks (1/1024 a frame) and the mean is rounded. U7's mean was floored: it sat
+                 * half a count under the gaps' own, the sum gained half a count a frame for ever, and
+                 * within a minute of power-up read 60 % of a frame with every entry on time: the net cut
+                 * every voice but the newest (Zach's unit, "it's monophonic"). The limits are off
+                 * (mu_latelim): this figure is only read until the sum is replaced, since it also drops
+                 * a gap over 424 us, which is what a note's start under eight voices makes. */
+                if (d > 40000u && d < 56000u) {
+                    if (!lt_per) lt_per = d << 8;
+                    int l = (int)lt_acc + (int)(d << 8) - (int)lt_per;
+                    if (l < 0) l = 0;
+                    l -= l >> 10;
+                    lt_acc = (u32)l;
+                    lt_per = (u32)((int)lt_per + (((int)(d << 8) - (int)lt_per + 128) >> 8));
+                    mu_late = lt_acc >> 8;
+                } else if (d) { lt_acc = 0; mu_late = 0; }
+                if (mu_late > mu_latemax) mu_latemax = mu_late;
+            }
+            h_st = st; h_fb = DTCN3 - st; h_fbsum += h_fb >> 4;
+            if (mu_tg_new) {
+                struct mu_tgrec *g = &mu_tg[mu_tg_n & 31u];
+                mu_tg_new = 0;
+                g->pre = (int)(mu_tg_t[0] - st); g->own = mu_tg_t[1] - mu_tg_t[0];
+                g->tomulti = h_fb; g->before = mflt_elnow; g->work = 0; g->end = 0;
+                mu_tg_n++; tg_pend = 1;
+                if (mt_on) {
+                    for (u32 i = 0; i < 8; i++) tp_t[i] = mt_acc[i];
+                    for (u32 i = 0; i < 16; i++) tp_p[i] = mp_acc[i];
+                    tp_live = 1;
+                }
+            }
+        }
+        if (++mflt_pkn >= 2756u) {
+            struct mu_hrec *q = &mu_hist.r[mu_hist.head & 127u];
+            q->sec = h_sec++; q->pk = (u16)sat16(mflt_elpk); q->av = (u16)(mflt_avsum / 2756u);
+            q->ivmax = (u16)sat16(h_ivmax >> 1); q->late = (u16)sat16(h_late);
+            q->vmax = (u8)h_vmax; q->notes = (u8)(h_notes > 255u ? 255u : h_notes);
+            q->capyes = (u8)(mu_hcap > 255u ? 255u : mu_hcap); q->cuts = (u8)(h_cuts > 255u ? 255u : h_cuts);
+            q->ghard = (u8)(h_gh > 255u ? 255u : h_gh); q->gsoft = (u8)(h_gs > 255u ? 255u : h_gs);
+            q->timed = mt_on; q->pkv = (u8)h_pkv; q->pkn = (u8)h_pkn;
+            q->flmax = (u16)sat16(h_flmax >> 1); q->flav = (u16)sat16(h_flsum / 345u);
+            q->fbav = (u16)sat16(h_fbsum / 345u);
+            mu_hist.magic = 0x4d554831u; mu_hist.head++;
+            h_ivmax = h_late = h_vmax = h_notes = mu_hcap = h_cuts = h_gh = h_gs = 0;
+            h_pkel = h_pkv = h_pkn = h_flmax = h_flsum = h_fbsum = 0;
+            mflt_pkn = 0; mflt_elshow = mflt_elpk; mflt_elpk = 0;
+            mflt_avshow = mflt_avsum / 2756u; mflt_avsum = 0;
+        }
+        mflt_ellast = mflt_elnow; mflt_elavg += (u32)(((int)mflt_elnow - (int)mflt_elavg) >> 2);
+        mflt_elnow = 0; mu_sum = 0;
     }
     tg_last = t; mu_t0 = DTCN0;
 }
@@ -403,6 +863,11 @@ void mflt_end(u32 t) {
     mu_sum += DTCN0 - mu_t0; mu_t0 = DTCN0;
     mflt_elnow = mu_sum;
     if (mu_sum > mflt_elpk) mflt_elpk = mu_sum;
+    if (h_st) {                                           /* S2: this track's end, from the frame's entry */
+        u32 fl = DTCN3 - h_st;
+        if (fl > h_flmax) h_flmax = fl;
+        h_fl = fl;                                        /* the chunk's last track's stays */
+    }
 }
 
 /* k (Q16) from Q 0..127: 12 dB 1.414 .. 0.05; 24 dB, the resonant stage 0.765 .. 0.05 (the other 1.848) */
@@ -420,19 +885,39 @@ void mflt_run(u32 t, u32 v, int *buf, u32 n, u32 inc) {
      * mixed). Past MU_TSOFT a voice in its release fades out (MULTI's ~2 ms release); past MU_THARD
      * any extension does: notes are dropped before the ColdFire misses the audio (the freeze, its
      * output looping). */
+    if (mu_env_st[t * 8u + v] != E_OFF) h_vn++;
     if (v && mu_env_st[t * 8u + v] != E_OFF) {
         u32 el = mu_sum + (DTCN0 - mu_t0);
         mflt_elnow = el;
         if (el > mflt_elpk) mflt_elpk = el;
-        if (el > MU_THARD || (el > MU_TSOFT && mu_env_st[t * 8u + v] == E_REL)) {
+        /* U7: the soft limit's fades are chosen once a chunk, the quietest releasing voice first
+         * (mflt_begin). Here it faded every releasing voice whose turn in the render came after the
+         * chunk's work had passed the limit: with three ColdFire-filtered voices under an arpeggio
+         * that was all of them but slot 1's, which rang its whole release -- one note a loop held over
+         * the others cut short (Zach, 28 Nov 2026). */
+        u32 hard = el > MU_THARD || mu_late > mu_latelim[1];
+        if (hard) {
+            if (!mu_env_fast[t * 8u + v]) h_gh++;
             mu_env_st[t * 8u + v] = E_REL; mu_env_fast[t * 8u + v] = 1;
             mflt_gseen[t] = mflt_chunk;               /* the UI's '!' for a second */
         }
     }
     if (!p->on || !n || !inc) return;
     u32 x = t * 8u + v;
+    /* no edge: 1 = ran open, so an edge brought in is seeded (263). S0: before the filter's envelope,
+     * which has nothing to move then (no edge means no envelope depth): about 60 instructions a voice */
+    if (!p->any) { sc_key[x] = 1; return; }
+    if (!vl_ctl) vl_seen[x] = 0;                 /* filtered here: the DSP's copy of its coefficients is not kept up */
+    /* U3: a held voice whose filter envelope rests at SUS, with the track's values, the rate and its
+     * own state as they were when its last slot was made, in the frame before: the same slot again.
+     * (About 60 instructions for the walk below.) */
+    else if (fe_st[x] == E_SUS && mu_env_st[x] != E_REL && mu_env_st[x] != E_OFF && !vl_flag[x] && vl_last[x]
+             && fk_ver[x] == par_ver[t] && fk_inc[x] == inc && vl_fc - vl_seen[x] <= 1u) {
+        vl_fw = vl_last[x]; vl_wrote = 1; vl_seen[x] = vl_fc; vl_live = 8;
+        return;
+    }
     u32 e = fenv(t, x);
-    if (mu_env_st[x] == E_OFF) return;
+    if (mu_env_st[x] == E_OFF && !mu_g0) return;
 
     /* the band in 1/64 octave over 20 Hz: BASE 0..640, the LP BASE + WIDTH */
     int sh = (int)(((int)(e >> 4) * p->dep * 10) >> 12);                  /* e Q16: 640 * e * dep / 64 */
@@ -440,11 +925,22 @@ void mflt_run(u32 t, u32 v, int *buf, u32 n, u32 inc) {
         kt_key[x] = (u8)(p->keyt + 1u);
         kt_val[x] = ((int)fe_note[x] - 60) * (int)p->keyt * 128 / (12 * 127);
     }
-    sh += kt_val[x];
-    int ph = p->ph0 + sh;
-    int pl = p->pl0 + sh;
-    int do_hp = ph > 0, do_lp = pl < 640;
-    if (!do_hp && !do_lp) return;
+    /* V2: ENV on both edges (the band slides), on BASE's alone (the top one stays: the band narrows,
+     * to nothing at most) or on the top one alone (BASE stays). KEYT moves both. */
+    int ph = p->ph0 + kt_val[x] + (p->envm == 2u ? 0 : sh);
+    int pl = p->pl0 + kt_val[x] + (p->envm == 1u ? 0 : sh);
+    if (p->envm == 1u && ph > pl) ph = pl;
+    if (p->envm == 2u && pl < ph) pl = ph;
+    int do_hp = p->hp_ok && ph > 0, do_lp = p->lp_ok && pl < 640;
+    if (!do_hp && !do_lp) {
+        sc_key[x] = 1;
+        if (vl_ctl) {
+            vl_fw = (unsigned short)(1u | (u32)(vl_flag[x] & 1u) << 7 | (u32)(vl_flag[x] & 2u) << 7);
+            vl_flag[x] = 0; vl_wrote = 1; vl_live = 8;
+            vl_last[x] = 1; fk_ver[x] = par_ver[t]; fk_inc[x] = inc; vl_seen[x] = vl_fc;
+        }
+        return;
+    }
 
     /* L = 64 log2(fc / rate): 20 Hz over 44100 * inc / 2^26 */
     static u32 inc_k[8] DATA;                   /* 262: log2 only when the track's rate changes */
@@ -459,20 +955,22 @@ void mflt_run(u32 t, u32 v, int *buf, u32 n, u32 inc) {
      * the highpass from rest (it passes the signal), the lowpass at the signal (turning WDTH down
      * past full brought the LP in from 0: a click) */
     u32 was = sc_key[x];
+    u32 seed = 0;                               /* for the DSP: $20 the highpass from rest, $40 the lowpass at the signal */
     if (was) {
-        if (do_hp && !(was & 2u)) { int *h = &fs[x][0][0][0]; h[0] = h[1] = h[2] = h[3] = 0; }
+        if (do_hp && !(was & 2u)) { int *h = &fs[x][0][0][0]; h[0] = h[1] = h[2] = h[3] = 0; seed |= 0x20u; }
         if (do_lp && !(was & 4u)) {
             int x0 = do_hp ? 0 : (buf[0] >> 7) + (buf[1] >> 7);
-            int *l = &fs[x][0][2][0]; l[0] = 0; l[1] = x0; l[2] = 0; l[3] = x0;
+            int *l = &fs[x][0][2][0]; l[0] = 0; l[1] = x0; l[2] = 0; l[3] = x0; seed |= 0x40u;
         }
     }
     sc_key[x] = (u8)key;
+    u32 newc = was != key;                      /* the stages' coefficients changed this chunk (for the DSP's copy) */
     /* Q10: coefficients when the edge's cutoff, Q or slope changed (269 recomputed them every chunk:
      * the same values while the envelope holds) */
     if (do_hp) {
         u32 sig = 0x80000000u | (ns[0] - 1u) << 23 | (u32)p->qhp << 16 | ((u32)(L0 + ph) & 0xffffu);
         if (sc_sig[x][0] != sig) {
-            sc_sig[x][0] = sig;
+            sc_sig[x][0] = sig; newc = 1;
             u32 g = g_of(L0 + ph);
             if (ns[0] == 1) coef(&s[0][0], g, K12(p->qhp));
             else { coef(&s[0][0], g, K24A); coef(&s[0][1], g, K24(p->qhp)); }
@@ -481,7 +979,7 @@ void mflt_run(u32 t, u32 v, int *buf, u32 n, u32 inc) {
     if (do_lp) {
         u32 sig = 0x80000000u | (ns[1] - 1u) << 23 | (u32)p->qlp << 16 | ((u32)(L0 + pl) & 0xffffu);
         if (sc_sig[x][1] != sig) {
-            sc_sig[x][1] = sig;
+            sc_sig[x][1] = sig; newc = 1;
             u32 g = g_of(L0 + pl);
             if (ns[1] == 1) coef(&s[1][0], g, K12(p->qlp));
             else { coef(&s[1][0], g, K24A); coef(&s[1][1], g, K24(p->qlp)); }
@@ -490,17 +988,54 @@ void mflt_run(u32 t, u32 v, int *buf, u32 n, u32 inc) {
 
     /* PCM << 16; one channel (Zach, 254: mono samples): a stereo source is summed to mono by the first
      * stage, the last writes both sides. Stage i (0..1 HP, 2..3 LP) at fs[x][0][i], sc[x][i / 2][i & 1]. */
-    u32 last = (do_lp ? 2u + ns[1] : ns[0]) - 1u;
-    u32 plan = 0, sh8 = 0, first = 2u;
-    if (do_hp) for (u32 k = 0; k < ns[0]; k++) {
-        plan |= (0x80u | (1u | first | (k == last ? 4u : 0u)) << 2 | k) << sh8;
-        sh8 += 8; first = 0;
+    static u32 sc_plan[64] DATA;                /* R5: the stage plan, kept while the edges and slopes stand */
+    u32 plan = sc_plan[x];
+    if (was != key) {
+        u32 last = (do_lp ? 2u + ns[1] : ns[0]) - 1u;
+        u32 sh8 = 0, first = 2u;
+        plan = 0;
+        if (do_hp) for (u32 k = 0; k < ns[0]; k++) {
+            plan |= (0x80u | (1u | first | (k == last ? 4u : 0u)) << 2 | k) << sh8;
+            sh8 += 8; first = 0;
+        }
+        if (do_lp) for (u32 k = 0; k < ns[1]; k++) {
+            plan |= (0x80u | (first | (2u + k == last ? 4u : 0u)) << 2 | (2u + k)) << sh8;
+            sh8 += 8; first = 0;
+        }
+        sc_plan[x] = plan;
     }
-    if (do_lp) for (u32 k = 0; k < ns[1]; k++) {
-        plan |= (0x80u | (first | (2u + k == last ? 4u : 0u)) << 2 | (2u + k)) << sh8;
-        sh8 += 8; first = 0;
+    if (vl_ctl) {
+        /* the DSP runs the stages (voicelink.asm, vl_mix): the flags, and when they changed each stage's
+         * a1 a2 a3 b1 b2 as Q16 (they are Q16 values here, kept << 15) */
+        unsigned short *o = vl_ctl;
+        u32 f = 1u | (u32)do_hp << 1 | (u32)do_lp << 2 | (u32)(ns[0] == 2u) << 3 | (u32)(ns[1] == 2u) << 4;
+        if (vl_fc - vl_seen[x] > 1u) newc = 1;
+        if (newc) {
+            for (u32 i = 0; i < 4; i++) {
+                if (!(i < 2 ? (do_hp && i < ns[0]) : (do_lp && i - 2u < ns[1]))) continue;
+                const struct stage *c = &s[i >> 1][i & 1];
+                unsigned int *q = (unsigned int *)(o + 20 + 5 * i);       /* two longs and a word: a write each */
+                q[0] = (c->a1 >> 15) << 16 | (c->a2 >> 15); q[1] = (c->a3 >> 15) << 16 | (c->b1 >> 15);
+                o[24 + 5 * i] = (unsigned short)(c->b2 >> 15);
+            }
+        }
+        vl_fw = (unsigned short)(f | seed | (u32)(vl_flag[x] & 1u) << 7 | (u32)(vl_flag[x] & 2u) << 7 | (newc ? 0x200u : 0u));
+        vl_flag[x] = 0;
+        vl_wrote = 1; vl_live = 8;
+        vl_last[x] = (unsigned short)f; fk_ver[x] = par_ver[t]; fk_inc[x] = inc; vl_seen[x] = vl_fc;
+        return;
     }
     mflt_stages(buf, n, &fs[x][0][0][0], &s[0][0], plan);
+}
+
+/* Is any edge of track t's MULTIFILTER on this chunk? (multi.s .vl_open: the voices' block for the DSP is
+ * the filtered kind then.) Fills the track's values as mflt_run's first call of the chunk does. */
+u32 mflt_any(u32 t) {
+    if (t > 7) return 0;
+    u8 id = U8(0x46104d03u);                     /* stock's count of frames, mod 8 */
+    if (id != vl_fid) { vl_fid = id; vl_fc++; }
+    mflt_fill(t);
+    return par[t].any;
 }
 
 /* After the frame builder's copy (mu_dsp_hook): a MULTIFILTER track's DSP FILTER is open (BASE 0,
@@ -535,12 +1070,27 @@ static int sat_add(int a, int b) {
  * sample starting mid-wave) and goes into the offset, so the mix starts where it left off; the offset
  * decays. 1.0: the new note's own first frame is part of the jump, and starts from the old level. */
 static int mu_out[8][2] DATA;
+/* R9. With every voice pitched on its own (mu_unity) the handoff is continuous, and the mix's step
+ * from one chunk to the next at a note is mostly the held notes' own movement: taken as a jump, it put
+ * a step of that size under every new note (a tick, louder the brighter the held notes). So the jump
+ * is now what really starts or stops at the note: the new primary's own first frame (mu_dc_prim,
+ * after its gain and filter: nothing under an attack), added to the offset still decaying; and only
+ * where a sounding voice was overwritten (mu_cut, multi.s) the mix's whole step, as before. */
+extern u8 mu_unity;
+u8 mu_cut[8] DATA;
+static int mu_dcp[8][2] DATA;
+void mu_dc_prim(u32 t, int *buf) {
+    if (t < 8 && mu_trig[t]) { mu_dcp[t][0] = buf[0]; mu_dcp[t][1] = buf[1]; }
+}
 void mu_dc_apply(u32 t, int *buf, u32 n) {
     if (t > 7 || !n) return;
     int l = mu_dc[t][0], r = mu_dc[t][1];
     if (mu_trig[t]) {
         mu_trig[t] = 0;
-        l = mu_out[t][0] - buf[0]; r = mu_out[t][1] - buf[1];
+        if (mu_cut[t]) h_cuts++;
+        if (mu_cut[t] || !mu_unity) { l = mu_out[t][0] - buf[0]; r = mu_out[t][1] - buf[1]; }
+        else { l = sat_add(l, -mu_dcp[t][0]); r = sat_add(r, -mu_dcp[t][1]); }
+        mu_cut[t] = 0;
     }
     if (l || r) {
         for (u32 i = 0; i < n; i++) {

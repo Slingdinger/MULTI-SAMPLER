@@ -155,9 +155,11 @@ static char alab_keep[5][6] DATA;
 static u8 en_keep[6] DATA, aen_keep[5] DATA;   /* the enable bytes as stock had them */
 static void fl_defaults(void);
 static void fl_ui(void);
+static void fl_envlab(void);
 void mf_ui(void) {
     fl_defaults();
     fl_ui();
+    fl_envlab();
     u32 m = is_multi();
     if (!h_read) {
         h_e = get_handler(4); h_f = get_handler(5);
@@ -375,24 +377,52 @@ u32 mf_lvl_take(u32 enc, int delta) {
  * reads HPQ instead of BASE, E LPQ instead of WDTH, until clicked again; push + turn is stock's
  * faster turn and toggles nothing. The Q values are FX1's SETUP B and C (lane 51, 52). Which one
  * shows is not saved: a load shows BASE and WDTH. */
-static u8 q_on[8][2] DATA, q_turned[2] DATA;
+static u8 q_on[8][2] DATA, q_turned[3] DATA;
+/* V2: a click of F steps what ENV moves: both edges (ENV), BASE's alone (ENVB), the top one alone (ENVW).
+ * It lives in the Part's FLEX TSTR byte (mflt.c mflt_fill): 0 both, 2 BASE, 3 WDTH. F's label says
+ * which, written into FILTER's descriptor at each draw (fl_ui's saved segment covers the labels). */
+#define ENVM_AT(t) (PART() + 0x8ed80u + 0x1dau + 30u * (t) + 6u + 4u)
+static u32 envm_get(u32 t) { u32 v = U8(ENVM_AT(t)); return v == 2u ? 1u : v == 3u ? 2u : 0u; }
+/* U6: only on MULTIFILTER's page itself. With FX1's SETUP window open over it (0x460d175c, the open
+ * window's record, 0 with none) D and E are SETUP's HP and LP slope switches: with E clicked to LPQ a
+ * turn of E in SETUP edited LPQ unseen and the switch never got it (Zach, 28 Nov 2026: "the lp24 knob
+ * gets stuck there"). */
+static int q_page(void) { return mflt_page() && !U32(0x460d175cu); }
 #define ENC_HELD(e) (U32(0x46c7d8eeu + (0x38u + (e)) * 24u) != 0)
 #define KNOB_ANIM_K(k) U32(0x46c7d244u + 20u * (k) + 4u)
 /* from stock's key handler's entry (0x40031734, mu_qkey): never takes the key */
 void mf_q_key(u32 code, u32 down) {
-    if (code != 0x3bu && code != 0x3cu) return;
+    if (code < 0x3bu || code > 0x3du) return;
     u32 e = code - 0x3bu;
     if (down) { q_turned[e] = 0; return; }
-    if (!mflt_page() || q_turned[e]) return;
-    q_on[TRACK()][e] ^= 1u;
+    if (!q_page() || q_turned[e]) return;
+    if (e == 2u) {
+        static const u8 next[3] = {2, 3, 0};
+        u32 t = TRACK();
+        U8(ENVM_AT(t)) = next[envm_get(t)];
+        part_edited();
+    } else q_on[TRACK()][e] ^= 1u;
     MAIN_DRAW(-1);
 }
 /* from stock's encoder dispatch (0x40031944, mu_qturn): 1 = taken (D / E showing a Q) */
+extern u8 mt_on;
+static u8 cpu_sel DATA;                 /* S1: the F cell's reading, stepped by a turn of F (mf_q_turn) */
 u32 mf_q_turn(u32 enc, int delta) {
+    if (enc == 5u && atk_page()) {              /* S1: F on MULTI's AMP page steps the load reading */
+        int k = (int)cpu_sel + (delta > 0 ? 1 : -1);
+        cpu_sel = (u8)(k < 0 ? 6 : k > 6 ? 0 : k);
+        mt_on = cpu_sel != 0u;
+        MAIN_DRAW(-1);
+        return 1;
+    }
+    if (enc == 5u) {                            /* V2: F turned while pushed: the push is not a click */
+        if (ENC_HELD(enc)) q_turned[2] = 1;
+        return 0;
+    }
     if (enc != 3u && enc != 4u) return 0;
     u32 e = enc - 3u;
     if (ENC_HELD(enc)) q_turned[e] = 1;
-    if (!mflt_page() || !q_on[TRACK()][e]) return 0;
+    if (!q_page() || !q_on[TRACK()][e]) return 0;
     u32 t = TRACK();
     int v = KNOB_STEP(enc, delta, (int)(U8(LN(t, 51u + e)) & 127u));
     u8 b = (u8)(v < 0 ? 0 : v > 127 ? 127 : v);
@@ -403,7 +433,7 @@ u32 mf_q_turn(u32 enc, int delta) {
     return 1;
 }
 /* D and E's cells on MULTIFILTER's page: a Q shown over the stock knob, and the click arrow */
-extern unsigned mflt_chunk, mflt_gseen[8], mflt_elshow, mt_show[8];
+extern unsigned mflt_chunk, mflt_gseen[8], mflt_elshow, mflt_avshow, mt_show[8];
 static void q_cells(u32 page) {
     if (page != 3u || !mflt_track()) return;
     u32 t = TRACK(), boxed = U32(0x460d16f0u) != 0;
@@ -421,6 +451,16 @@ static void q_cells(u32 page) {
             FILL(PLANE, x + 9, 9, x + 9, 9, 1);
         }
     }
+    if (!boxed) {                                   /* V2: and F's, the ENV switch */
+        FILL(PLANE, 108, 10, 110, 10, 1);
+        FILL(PLANE, 109, 9, 109, 9, 1);
+    }
+}
+static void fl_envlab(void) {
+    static const char lab[3][6] = {"ENV", "ENVB", "ENVW"};
+    if (!fl_shown) return;
+    u32 m = mflt_track() ? envm_get(TRACK()) : 0;
+    for (u32 i = 0; i < 6; i++) U8(FILT_P + 0x16u + 6u * 5u + i) = (u8)lab[m][i];
 }
 static u8 atk_drawn DATA;
 static void atk_cell(u32 page) {
@@ -436,24 +476,31 @@ static void atk_cell(u32 page) {
         int av = fl ? (int)mf_atk_get() : 127 - (int)(U8(0x80000810u + 72u * TRACK() + 17u) & 127u);
         WIDGET(40, ky, 6u, av, boxed ? 6u : 0u, 0u, PLANE);
         TEXT(FONT, PLANE, 49, ky + (boxed ? 9 : 20), 1, 0, (const char *)0x400b451du, "ATK");  /* after: the knob clears row 7 */
-        /* 266: on the AMP page, blank F shows MULTI's render time: the peak of the last second, in % of
-         * a 16-sample chunk (4096 DTCN0 counts), from the primary's filter call to the last voice's */
+        /* S1: on the AMP page, blank F shows MULTI's load, in % of a 16-sample chunk (4096 DTCN0
+         * counts). A turn of F steps the reading and it stays. The first: above, the last second's
+         * worst chunk; below, its average and the voices sounding on all MULTI tracks. Then the
+         * phases, a second's average in tenths of %: PRI the primary's render, RND the extensions'
+         * fetches, INT their interpolation, FLT the filters, MIX gains and mixes, ENV envelopes
+         * (2756 chunks x 4096 counts / 1000 = 11289). They are timed only while one shows. */
         if (!fl) {
-            static char pc[8];
-            /* Q9 timing build: F turns through MULTI's phases, ~2 s each. CPU: this track's peak
-             * (266); the rest a second's average over all MULTI tracks in tenths of % of a chunk
-             * (2756 chunks x 4096 counts / 1000 = 11289); VOI the voices sounding, tenths. */
-            static const char lab[9][4] = {"CPU", "TOT", "PRI", "RND", "INT", "FLT", "MIX", "ENV", "VOI"};
-            u32 k = (mflt_chunk / 5512u) % 9u, v;
-            if (!k) SPRINTF(pc, "%d", (int)(mflt_elshow * 100u / 4096u));
-            else {
-                if (k == 8u) v = mt_show[7] / 276u;
-                else if (k == 4u) v = (mt_show[3] > mt_show[4] ? mt_show[3] - mt_show[4] : 0u) / 11289u;
-                else { static const u8 slot[8] = {0, 0, 1, 4, 0, 5, 6, 2}; v = mt_show[slot[k]] / 11289u; }
+            static char pc[8], pl[8];
+            static const char lab[7][4] = {"", "PRI", "RND", "INT", "FLT", "MIX", "ENV"};
+            u32 k = cpu_sel, v;
+            mt_on = k != 0u;
+            if (!k) {
+                u32 nv = 0;
+                for (u32 x = 0; x < 64; x++) if (mu_env_st[x]) nv++;
+                SPRINTF(pl, "%d", (int)(mflt_elshow * 100u / 4096u));         /* the upper row */
+                SPRINTF(pc, "%d %d", (int)(mflt_avshow * 100u / 4096u), (int)nv);
+            } else {
+                static const u8 slot[7] = {0, 1, 4, 0, 5, 6, 2};
+                if (k == 3u) v = (mt_show[3] > mt_show[4] ? mt_show[3] - mt_show[4] : 0u) / 11289u;
+                else v = mt_show[slot[k]] / 11289u;
                 SPRINTF(pc, "%d.%d", (int)(v / 10u), (int)(v % 10u));
+                for (u32 i = 0; i < 4; i++) pl[i] = lab[k][i];
             }
-            TEXT(FONT, PLANE, 109, 28, 1, 0, (const char *)0x400b451du, lab[k]);
-            TEXT(FONT, PLANE, 109, 18, 1, 0, "XXXX", pc);
+            TEXT(FONT, PLANE, 109, 28, 1, 0, "XXXX", pl);
+            TEXT(FONT, PLANE, 109, 18, 1, 0, "XXXXX", pc);
         }
         /* 265: a CPU guard (MULTIFILTER's or MULTI's render guard) acted in the last second: "!" */
         if (mflt_chunk - mflt_gseen[TRACK()] < 2756u && mflt_gseen[TRACK()]) TEXT(FONT, PLANE, 56, ky + (boxed ? 9 : 20), 1, 0, "X", "!");

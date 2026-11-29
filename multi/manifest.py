@@ -30,10 +30,17 @@ MODULE = Module(
                ("SYNTH MACHINE", "the MIDI chromatic note-on / note-off sites")),
     linked=(Linked("multi", "modules/multi/multi.s", dram=True),
             Linked("mf", "modules/multi/mf.s", cpu="5475", dram=True),
-            Linked("mflt", "modules/multi/mflt.s", cpu="5475", dram=True)),
+            Linked("mflt", "modules/multi/mflt.s", cpu="5475", dram=True,
+                   defsyms=(("RMT_TRACE", 0),))),            # REMOTE's frame trace, 0 without it
     detours=(
         Detour(0x400041C4, H("4eba379a4fef0018"), "multi", "mu_call",
                "render and mix four states only for raw MULTI tracks", pad_to=8),
+        Detour(0x40004862, H("720713c1fc04401c"), "multi", "vx_s0",
+               "VOICE LINK TEST: the transfer chain's start, timed", pad_to=8),
+        Detour(0x40004A38, H("700113c0fc0a400c"), "multi", "vx_s4",
+               "VOICE LINK TEST: a read and a write of a voice block before step 4", pad_to=8),
+        Detour(0x40004B44, H("420013c0fc0a400c"), "multi", "vx_end",
+               "VOICE LINK TEST: the transfer chain's last step, timed at its start", pad_to=8),
         Detour(0x40006820, H("2f0a2f02222f000c"), "multi", "mu_stop_voice",
                "stop the selected POLY extension without clearing the primary", pad_to=8),
         Detour(0x40007978, H("223c000000a8"), "multi", "voice_pointer",
