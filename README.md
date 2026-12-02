@@ -26,6 +26,9 @@ A multisampler for the Octatrack MKI/MKII (OS 1.40C), built as two
 - [The envelope: AMP](#the-envelope-amp)
 - [The filter: MULTIFILTER](#the-filter-multifilter)
 - [Sets and presets](#sets-and-presets)
+- [MULTIWAV: velocity layers](#multiwav-velocity-layers)
+- [MULTI PREFERENCES](#multi-preferences)
+- [Set requirements](#set-requirements)
 - [CPU load](#cpu-load)
 - [Known issues](#known-issues)
 - [MIDI ROUTING](#midi-routing)
@@ -191,6 +194,99 @@ Presets live beside the samples, so they load the same in any project. The full 
 
 ---
 
+## MULTIWAV: velocity layers
+
+**What it does**
+- Up to 8 velocity layers per note, one file per note.
+- The layers are slices in the file's `.ot`, softest first.
+- MODE **VELOCITY**: how hard a note is played picks its layer.
+- MODE **CYCLE**: each note plays the next layer (round robins).
+- Each voice keeps its layer: a held soft note stays soft when a loud one starts.
+- A set without slices plays as a plain MULTI set.
+
+**Where**
+- Layered sets go in `AUDIO/MULTI/MULTIWAVS/`.
+- MULTI PREFERENCES is pinned at the top of that folder and every folder under it.
+
+![A MULTIWAVS folder](images/10-multiwavs-folder.png)
+
+*A MULTIWAVS folder: MULTI PREFERENCES at the top, a layered set loaded.*
+
+---
+
+## MULTI PREFERENCES
+
+**Open it**
+- The first row of a MULTIWAVS folder, **YES** or **RIGHT**.
+- Or PERF's **LAYERS** item, **YES**. **NO** goes back to PERF.
+- **NO** closes it and saves to `<set>/MULTIWAV.TXT`, which loads with the set.
+
+![MULTI PREFERENCES](images/11-multi-preferences.png)
+
+**Rows**
+- **LAYERS**: 1-8.
+- **BOUNDS**: **SLICES** (the files' `.ot` slices) or **EQUAL** (each file cut into LAYERS equal parts).
+- **MODE**: VELOCITY or CYCLE.
+- **VELOCITY SPLITS**: where each layer above the first starts. Past five splits the row shows one at a
+  time (SPLIT n/N); **LEFT / RIGHT** step, a knob turns it.
+- **TRIG LAYER**: the layer the panel's keys and the trigs play.
+- **INPUT**: a readout of the last note's velocity and the layer it played.
+
+![Eight layers](images/12-eight-layers.png)
+
+*Eight layers: the splits one at a time.*
+
+![PERF's LAYERS item](images/13-perf-layers.png)
+
+*PERF's top bar: LAYERS opens MULTI PREFERENCES.*
+
+**Defaults**
+- No file, or a row left out: as many layers as slices, even splits, the top layer for trigs.
+
+**Under test**
+- A **LAYERS** table: a column per layer with **VEL** (where its velocity range starts) and **LVL**
+  (a -12 to +12 dB trim).
+
+![The LAYERS table](images/14-layers-table.png)
+
+**Next**
+- A **SET** row: each layer picks its source from another set (A1-8, B1-8, C1-8: the letter is the
+  set, alphabetical; the number its layer). **BUILD** writes a new mix set.
+
+---
+
+## Set requirements
+
+**Format**
+- WAV or AIFF at 44.1 kHz.
+- 16- or 24-bit PCM, mono or stereo. No 32-bit float.
+
+**RAM**
+- About 57 MB free for samples per project, shared by all tracks.
+- Files that don't fit fail to load.
+
+**Folders**
+- One folder per set under `AUDIO/MULTI/`. Layered sets go under `MULTIWAVS/`.
+- At most 128 files per set; names up to 32 characters; folders up to 4 deep.
+- Only the set's own files in its folder.
+
+**Note names**
+- Each file is named with its note, C3 = MIDI 48 (A3 = 220 Hz).
+- The note can't follow another letter: `NAME C4` works.
+- A note plays at most 12 semitones from its file.
+
+**Layers**
+- Up to 8 layers per note, in one file per note, softest first.
+- Each layer is a slice in the `.ot` file beside the `.wav`.
+- Ordered by brightness and crunch, and levelled equal.
+- No silence before the attack.
+- Mixing sets on the unit needs the same notes in each set.
+
+**Settings**
+- `MULTIWAV.TXT` in the set's folder: LAYERS, BOUNDS, MODE, VELOCITY SPLITS, TRIG LAYER, LEVELS.
+
+---
+
 ## CPU load
 
 MULTI reads and mixes its voices on the Octatrack's main processor. A load guard keeps a heavy patch
@@ -316,6 +412,8 @@ Edit the `.c`, then regenerate its `.s` (`m68k-elf-gcc`; the flags are in each `
 - **The whole keyboard** — whole octaves past 12 semitones from a file; the note map rebuilt as files
   load after power-up.
 - **ENV, ENVB, ENVW** — a click of F picks which edge the filter envelope moves.
+- **MULTIWAV** — velocity layers in one file per note, up to 8; VELOCITY or CYCLE.
+- **MULTI PREFERENCES** — the layer settings, pinned in MULTIWAVS folders and on PERF; the INPUT readout.
 
 ---
 
