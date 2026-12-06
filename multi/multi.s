@@ -955,7 +955,7 @@ mu_call:
         subq.l  #1,%d0
         bpl.s   .count_loop
         tst.l   %d4
-        beq.w   .mono                     | stock call clears the destination
+        beq.w   .idle                     | stock call clears the destination
 
         move.l  %d2,%d0
         move.l  %d0,%d1
@@ -1369,6 +1369,12 @@ mu_call:
         move.l  %d2,-(%sp)
         jsr     mu_dc_apply
         lea     12(%sp),%sp
+        move.l  mu_finc,-(%sp)            | ZT: the track's one filter, over its mix (mflt.c mflt_mix)
+        move.l  %d5,-(%sp)
+        move.l  40(%a5),-(%sp)
+        move.l  %d2,-(%sp)
+        jsr     mflt_mix
+        lea     16(%sp),%sp
         move.l  %d2,-(%sp)                | R1: this track's work into the chunk's load
         jsr     mflt_end
         addq.l  #4,%sp
@@ -1439,12 +1445,14 @@ mu_call:
         movea.l vl_cur,%a1
         tst.l   %d0
         beq.s   4f
+        subq.l  #1,%d0
+        bne.s   5f                        | ZT: one filter for the mix (mflt_mix): the ColdFire mixes
         moveq   #1,%d0
         move.b  %d0,5(%a0)                | filtered voices: the header is written when the call ends
         bra.s   3f
 4:      tst.b   vl_mixed                  | U5: the filter open: the ColdFire mixes, as before VOICE LINK
         bne.s   8f
-        clr.b   1(%a0)                    | the block is not this track's
+5:      clr.b   1(%a0)                    | the block is not this track's
         bra.w   9f
 8:      move.l  %d2,%d0
         addi.l  #0x5a01,%d0
@@ -1656,6 +1664,19 @@ mu_call:
         clr.l   mu_voice_selector
         movea.l 40(%a5),%a4
         bsr.w   .render
+        bra.s   .done
+| ZT: a MULTI track with no voice: stock's call clears the destination, and the track's one filter (mflt.c
+| mflt_mix, no rate: the last chunk's) rings out over it
+.idle:
+        clr.l   mu_voice_selector
+        movea.l 40(%a5),%a4
+        bsr.w   .render
+        clr.l   -(%sp)
+        move.l  52(%a5),-(%sp)
+        move.l  40(%a5),-(%sp)
+        move.l  48(%a5),-(%sp)
+        jsr     mflt_mix
+        lea     16(%sp),%sp
 .done:
         clr.l   mu_voice_selector
         movem.l (%sp),%d2-%d7/%a2-%a5
@@ -4328,13 +4349,10 @@ mu_release_key:
         move.l  (0xfc07c00c).l,%d0
         move.l  %d0,mu_ak_t+8
         move.l  (%sp)+,%d0
-        lea     rt_locks,%a0             | MIDI ROUTING's audio-step locks for the note (OctaZach 214;
-        cmpa.l  #0,%a0                   | weak: MULTI builds without it)
-        beq.s   .ak_nolocks
-        lea     -8(%sp),%sp
-        movem.l %d4/%a1,(%sp)
-        move.l  %d4,-(%sp)
-        jsr     (%a0)
+        lea     -8(%sp),%sp               | MIDI ROUTING's audio-step locks for the note (OctaZach 214): ZS, mf.c
+        movem.l %d4/%a1,(%sp)             | mf_rl: the step found at a MIDI key's press, or else rt_locks' walk
+        move.l  %d4,-(%sp)                | here (nothing without MIDI ROUTING in the build)
+        jsr     mf_rl
         addq.l  #4,%sp
         movem.l (%sp),%d4/%a1
         lea     8(%sp),%sp

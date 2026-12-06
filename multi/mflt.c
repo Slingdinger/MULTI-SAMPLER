@@ -162,6 +162,13 @@ static u32 env_step(u32 v);
  * working them out cost about 10 us a chunk on the unit (three env_steps, four divides): now only when
  * one of the bytes changed. mu_fillc 0 works them out every chunk. */
 u8 mu_fillc DATA = 1;
+/* ZT: one filter for the track. With ENV at none and KEYT 0 every voice's filter has the same coefficients
+ * all the time, and the filter is linear: the voices' sum through one filter is the sum of the voices each
+ * through its own. So the voices are mixed as with no filter (multi.s, one pass a voice, mflt_on 0; none
+ * goes to the DSP, mflt_any) and the track's mix is filtered once (mflt_mix): the cost of one voice's
+ * filter whatever the voices, where each paid its own. mu_onef 0: a filter a voice, as before ZT. */
+u8 mu_onef DATA = 1;
+#define ONE(p) (mu_onef && (p)->any && (p)->dep == 0 && (p)->keyt == 0)
 u32 mu_fill_n DATA;
 static u32 fill_sig[8][4] DATA;
 static unsigned short par_ver[8] DATA;           /* U3: counts mflt_fill's refills of a track's values */
@@ -183,7 +190,7 @@ static void mflt_fill(u32 t) {
     em = sw == 1u ? 1u : sw == 2u ? 2u : em == 2u ? 1u : em == 3u ? 2u : 0u;
     u32 s3 = 0x10000u | em << 20 | (u32)LANE(t, 55) << 8 | on;
     u32 *g = fill_sig[t];
-    if (mu_fillc && g[0] == s0 && g[1] == s1 && g[2] == s2 && g[3] == s3) { mflt_on[t] = p->any; return; }
+    if (mu_fillc && g[0] == s0 && g[1] == s1 && g[2] == s2 && g[3] == s3) { mflt_on[t] = p->any && !ONE(p); return; }
     g[0] = s0; g[1] = s1; g[2] = s2; g[3] = s3;
     mu_fill_n++;
     par_ver[t]++;
@@ -210,7 +217,7 @@ static void mflt_fill(u32 t) {
     p->hp_ok = !(p->base == 0 && (em == 2u || p->dep == 0));
     p->lp_ok = !((u32)p->base + (u32)p->width >= 127u && (em == 1u || p->dep == 0));
     p->any = p->on && (p->hp_ok || p->lp_ok);
-    mflt_on[t] = p->any;
+    mflt_on[t] = p->any && !ONE(p);
 }
 
 /* A new primary on track t (owner: its key, 0xff none); the old one moved to extension slot e (0..6),
@@ -793,9 +800,16 @@ static void voices_cap(void) {
  * (multi.s mu_pace_in) asks here before it arms a key: with MULTI's last chunk over mu_room_lim (in 4096ths
  * of a chunk: 1024 = 25 %) the track's quietest releasing voice (else its quietest past its attack) fades
  * as W5's steal does (fast 2, 12 chunks) and the key waits; PACE_MAX frames on it goes regardless. */
-u32 mu_room_lim DATA = 1024u, mu_roomw DATA, mu_roomf DATA;
+/* ZU: 1311 = 32 %. Z4's 25 % was set when a note's frame reached MULTI at 74 %; since ZO-ZS it does at about
+ * 55 %, and at 25 % the guard faded a ringing voice at every new note once five or six rang (seven voices are
+ * about 30 % of a chunk, eight 32 %): eight never rang together. At 32 % a note over seven ringing voices has
+ * its room (on Zach's unit, 5 Dec: eight voices held, a note's frame ending at 98 % at worst, entries up to
+ * 15 % late, two fades in 20 s where 25 % made a hundred). mu_room_lim2, 25 % still, while voices are filtered
+ * one by one on the DSP (vl_live: ENV or KEYT on): their block makes the transfer chain longer, and at 35 %
+ * that froze the unit. mu_room_lim 0 turns the guard off for both. */
+u32 mu_room_lim DATA = 1311u, mu_room_lim2 DATA = 1024u, mu_roomw DATA, mu_roomf DATA;
 u32 mflt_room(u32 t) {
-    if (t > 7u || !mu_room_lim || mflt_ellast <= mu_room_lim) return 1;
+    if (t > 7u || !mu_room_lim || mflt_ellast <= (vl_live ? mu_room_lim2 : mu_room_lim)) return 1;
     mu_roomw++;
     u32 b = t * 8u, best = 64u, bl = 0xffffffffu;
     for (u32 x = b; x < b + 8u; x++)
@@ -986,7 +1000,7 @@ void mflt_run(u32 t, u32 v, int *buf, u32 n, u32 inc) {
     u32 x = t * 8u + v;
     /* no edge: 1 = ran open, so an edge brought in is seeded (263). S0: before the filter's envelope,
      * which has nothing to move then (no edge means no envelope depth): about 60 instructions a voice */
-    if (!p->any) { sc_key[x] = 1; return; }
+    if (!p->any || ONE(p)) { sc_key[x] = 1; return; }      /* ZT: or one filter for the mix */
     if (!vl_ctl) vl_seen[x] = 0;                 /* filtered here: the DSP's copy of its coefficients is not kept up */
     /* U3: a held voice whose filter envelope rests at SUS, with the track's values, the rate and its
      * own state as they were when its last slot was made, in the frame before: the same slot again.
@@ -1109,14 +1123,96 @@ void mflt_run(u32 t, u32 v, int *buf, u32 n, u32 inc) {
     mflt_stages(buf, n, &fs[x][0][0][0], &s[0][0], plan);
 }
 
-/* Is any edge of track t's MULTIFILTER on this chunk? (multi.s .vl_open: the voices' block for the DSP is
- * the filtered kind then.) Fills the track's values as mflt_run's first call of the chunk does. */
+/* The track's one filter (ZT), over its mix: buf, n stereo frames (PCM << 16) after the declick, in place;
+ * inc the rate of the track's buffer, 0 when no voice sounds (multi.s .idle: stock's render has cleared the
+ * buffer): the filter then rings out over the silence at the last rate, until its memory is under a PCM
+ * step, so a release's end is not cut where the last voice stops. Its memory and coefficients are a
+ * voice's (four stages, mflt_stages); f1key what it ran as in the chunk before (0 not at all, 1 open or a
+ * filter a voice: an edge then starts as a voice's does, the highpass from rest and the lowpass at the
+ * signal), f1seen that chunk. */
+static int f1s[8][8] DATA, f1lr[8] DATA;
+static struct stage f1c[8][2][2] DATA;
+static u32 f1sig[8][2] DATA, f1plan[8] DATA, f1seen[8] DATA, f1inc[8] DATA, f1idle[8] DATA;
+static u8 f1key[8] DATA;
+u32 mflt_one_n DATA;                           /* chunks filtered so */
+void mflt_mix(u32 t, int *buf, u32 n, u32 inc) {
+    if (t > 7 || !n) return;
+    u32 idle = !inc, fresh = mflt_chunk - f1seen[t] <= 1u;
+    if (idle) {
+        if (!fresh || f1key[t] < 2u) return;
+        mflt_fill(t);
+        inc = f1inc[t];
+    }
+    const struct mflt_par *p = &par[t];
+    int do_hp = p->hp_ok && p->ph0 > 0, do_lp = p->lp_ok && p->pl0 < 640;
+    if (!ONE(p) || (!do_hp && !do_lp)) { f1key[t] = idle ? 0u : 1u; f1seen[t] = mflt_chunk; return; }
+    if (inc != f1inc[t]) { f1inc[t] = inc; f1lr[t] = log2_64(inc) - 26 * 64; }
+    int L0 = -711 - f1lr[t];
+    u32 ns[2] = {p->shp ? 2u : 1u, p->slp ? 2u : 1u};
+    u32 key = 1u | (u32)do_hp << 1 | (u32)do_lp << 2 | ns[0] << 3 | ns[1] << 5;
+    u32 was = fresh ? f1key[t] : 0u;
+    int *st = f1s[t];
+    if (!was) for (u32 i = 0; i < 8; i++) st[i] = 0;
+    else {
+        if (do_hp && !(was & 2u)) st[0] = st[1] = st[2] = st[3] = 0;
+        if (do_lp && !(was & 4u)) {
+            int x0 = do_hp ? 0 : (buf[0] >> 7) + (buf[1] >> 7);
+            st[4] = 0; st[5] = x0; st[6] = 0; st[7] = x0;
+        }
+    }
+    f1key[t] = (u8)key; f1seen[t] = mflt_chunk;
+    struct stage (*s)[2] = f1c[t];
+    if (do_hp) {
+        u32 sig = 0x80000000u | (ns[0] - 1u) << 23 | (u32)p->qhp << 16 | ((u32)(L0 + p->ph0) & 0xffffu);
+        if (f1sig[t][0] != sig) {
+            f1sig[t][0] = sig;
+            u32 g = g_of(L0 + p->ph0);
+            if (ns[0] == 1) coef(&s[0][0], g, K12(p->qhp));
+            else { coef(&s[0][0], g, K24A); coef(&s[0][1], g, K24(p->qhp)); }
+        }
+    } else f1sig[t][0] = 0;
+    if (do_lp) {
+        u32 sig = 0x80000000u | (ns[1] - 1u) << 23 | (u32)p->qlp << 16 | ((u32)(L0 + p->pl0) & 0xffffu);
+        if (f1sig[t][1] != sig) {
+            f1sig[t][1] = sig;
+            u32 g = g_of(L0 + p->pl0);
+            if (ns[1] == 1) coef(&s[1][0], g, K12(p->qlp));
+            else { coef(&s[1][0], g, K24A); coef(&s[1][1], g, K24(p->qlp)); }
+        }
+    } else f1sig[t][1] = 0;
+    u32 plan = f1plan[t];
+    if (was != key) {
+        u32 last = (do_lp ? 2u + ns[1] : ns[0]) - 1u;
+        u32 sh8 = 0, first = 2u;
+        plan = 0;
+        if (do_hp) for (u32 k = 0; k < ns[0]; k++) {
+            plan |= (0x80u | (1u | first | (k == last ? 4u : 0u)) << 2 | k) << sh8;
+            sh8 += 8; first = 0;
+        }
+        if (do_lp) for (u32 k = 0; k < ns[1]; k++) {
+            plan |= (0x80u | (first | (2u + k == last ? 4u : 0u)) << 2 | (2u + k)) << sh8;
+            sh8 += 8; first = 0;
+        }
+        f1plan[t] = plan;
+    }
+    mflt_stages(buf, n, st, &s[0][0], plan);
+    mflt_one_n++;
+    if (!idle) { f1idle[t] = 0; return; }
+    u32 m = 0;                                  /* the tail: over when every stage's memory is under a PCM step */
+    for (u32 i = 0; i < 8; i++) m |= (u32)(st[i] < 0 ? -st[i] : st[i]);
+    if (m < 1024u || ++f1idle[t] > 8192u) f1key[t] = 0;
+}
+
+/* What filters track t's voices this chunk: 0 nothing (no edge of MULTIFILTER is on), 1 a filter a voice
+ * (multi.s .vl_open: the voices' block for the DSP is the filtered kind then), 2 one filter for the mix
+ * (ZT: the ColdFire mixes them, mflt_mix filters). Fills the track's values as mflt_run's first call of
+ * the chunk does. */
 u32 mflt_any(u32 t) {
     if (t > 7) return 0;
     u8 id = U8(0x46104d03u);                     /* stock's count of frames, mod 8 */
     if (id != vl_fid) { vl_fid = id; vl_fc++; }
     mflt_fill(t);
-    return par[t].any;
+    return !par[t].any ? 0u : ONE(&par[t]) ? 2u : 1u;
 }
 
 /* After the frame builder's copy (mu_dsp_hook): a MULTIFILTER track's DSP FILTER is open (BASE 0,

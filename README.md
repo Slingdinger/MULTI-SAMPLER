@@ -121,14 +121,15 @@ note never restarts the others.
 | Knob | What it does |
 |---|---|
 | LEVEL: **ATK** | Attack time, 0 (instant) to about 4.8 s. On this page LEVEL is ATK; the track's level is LEVEL on the other pages. |
-| A: **DEC** | How fast a held note fades down to SUS. The fade runs at a steady rate in dB, as a struck tine or string dies away: 60 dB in 0.6 s at 32, 3 s at 64, 13 s at 100, 40 s at 127. 0 is no decay stage. |
+| A: **DEC** | How fast a held note fades down to SUS. The fade runs at a steady rate in dB, as a struck tine or string dies away: 60 dB in 0.6 s at 32, 3 s at 64, 13 s at 100, 40 s at 127. 0 is no decay stage. DEC TRACK on [PERF](#playing-settings-perf) makes high notes fade faster than low ones. |
 | B: **SUS** | The level a held note stays at. |
 | C: **REL** | Release time after the key is let go. |
 | D: **VOL**, E: **BAL** | As stock. |
 | F | Blank. |
 
 A track turned MULTI starts with ATK 0, DEC 0, SUS 127, REL 2. For a looped piano or Rhodes set,
-start from SUS 0 and DEC about 110: a held note then dies away over about 20 seconds.
+start from SUS 0 and DEC about 110: a held note then dies away over about 20 seconds. With DEC TRACK
+about 95 the top notes die away sooner than the low ones, as the instrument's do.
 
 ---
 
@@ -173,10 +174,13 @@ the same for **LPQ**.
 - How far a note's velocity opens the envelope is FILT VEL on [PERF](#playing-settings-perf).
 - The filter is mono: a stereo sample is summed before it.
 - Its values are saved with the Part, and a MULTI preset carries them.
-- **On tracks 1-4 the filter runs on the DSP** (VOICE LINK): each voice is sent there before its filter
-  and gain, and the DSP filters and mixes them. That leaves the main processor free for more voices.
-  With the filter fully open nothing is sent: the voices are mixed as before. Tracks 5-8 filter on
-  the main processor.
+- **With ENV at its centre and KEYT 0 the track has one filter.** Every voice's filter would be the
+  same one, so the voices are mixed first and the mix is filtered once: the filter costs the same for
+  eight voices as for one. Turn ENV or KEYT and every voice has its own filter again.
+- **On tracks 1-4 a filter per voice runs on the DSP** (VOICE LINK): each voice is sent there before
+  its filter and gain, and the DSP filters and mixes them. That leaves the main processor free for more
+  voices. With the filter fully open, or one filter for the track, nothing is sent. Tracks 5-8 filter
+  on the main processor.
 
 Details in [multi/README.md](multi/README.md#multifilter).
 
@@ -240,6 +244,8 @@ a second or two of tone.
 - [`tools/loop_layers.py`](tools/loop_layers.py) makes a looped set from a packed one. It cuts every
   layer to about 2 s, puts the loop where the wave repeats best, takes each frequency band's own decay
   out of the loop (so the tone doesn't pulse at the loop's rate) and crossfades the wrap. A 15-note, 8-layer Rhodes went from 46 MB to 20 MB.
+  `--loud-seconds` loops the loud layers later, once a hard strike's bite has died down, and `--settle`
+  gives their loop the smoother tone the note reaches a little later still.
 - A plain (unlayered) file loops by its own LOOP setting, as on a FLEX track.
 
 ---
@@ -277,6 +283,10 @@ These are saved with the Part.
   the row shows one at a time (SPLIT n/N). YES opens the LAYERS table.
 - **TRIG LAYER**: the layer the panel's keys and the trigs play.
 - **INPUT**: a readout of the last note's velocity and the layer it played.
+
+**DEC TRACK** 0-127, the last row: how far a note's pitch sets its DEC fade. At 0 every note fades at
+DEC's rate. At 127 a note an octave above middle C fades twice as fast, an octave below half as fast.
+About 95 follows a Rhodes. Saved with the Part.
 
 ![The layer rows](images/12-layer-rows.png)
 
@@ -362,6 +372,10 @@ as the OS's own work. A sounding voice takes about 3 % of a frame, and a note's 
 times that in its one frame. About 12 voices fit in all today; eight on one track leave little room
 when a note starts. Guards keep a heavy patch from stalling the audio:
 
+- **A note waits for room.** When MULTI's last frame took over 32 % of it (25 % with a filter per voice
+  on the DSP), the quietest releasing voice fades before a waiting key starts; with none releasing,
+  the quietest held one.
+
 - **Note starts are paced.** A chord's keys start in successive frames when the processor is behind,
   so their costs don't pile into one frame.
 - **A note that needs a sounding voice waits for it.** The quietest voice fades in a few milliseconds
@@ -371,7 +385,7 @@ when a note starts. Guards keep a heavy patch from stalling the audio:
 - **Past about 44 % of a frame** in MULTI's own work (50 % with the filter on the DSP), release tails
   are shortened, the quietest first.
 
-What costs most: MULTIFILTER at 24 dB with both sides on, notes far from their file, stereo samples,
+What costs most: MULTIFILTER with ENV or KEYT on (a filter per voice), at 24 dB with both sides on, notes far from their file, stereo samples,
 and long releases under fast playing. Mono samples are cheapest: they are read and mixed once, not
 twice. A note with its own file is copied straight into the mix, so a set sampled at every key is
 cheaper than one sampled every third.
@@ -380,9 +394,9 @@ cheaper than one sampled every third.
 
 ## Known issues
 
-- **Eight held voices can click.** With eight notes ringing (the sustain pedal down) a new note's
-  start can run its frame over, heard as a click every few seconds under busy playing. Fewer VOICES,
-  or a shorter REL without the pedal, avoids it. Being worked on: the aim is eight voices, no clicks.
+- **With a filter per voice, eight don't all ring.** MULTIFILTER's ENV or KEYT on, a new note over
+  five or six ringing voices fades the quietest to make room. With ENV at its centre and KEYT 0, or
+  no filter, eight ring together.
 - **Fast playing over eight ringing voices can stall the audio** until a power-cycle. The guards fade
   voices early to prevent it; a shorter REL or fewer VOICES keeps clear of it.
 - **A note from an external keyboard can hang.** Rare; cause unknown.
@@ -391,8 +405,8 @@ cheaper than one sampled every third.
   destinations for MULTIFILTER are planned.
 - **The track's ARP at a high SPD plays one note** on a MULTI track.
 - **One MULTI track at a time** gets the DSP filter, and only on tracks 1-4.
-- **DEC is one rate for the whole keyboard.** A real Rhodes' top notes die away faster than its low
-  ones. Key tracking for DEC is next.
+- **Opening the LAYERS table holds the buttons** while it reads the sets beside the loaded one from
+  the card: some seconds with a large set. The sound carries on.
 - **The PERF window and the LAYERS table's SET row** are due a redesign.
 - **Not with DRUMMER** in the same build: both use the same hook.
 
@@ -493,6 +507,11 @@ Edit the `.c`, then regenerate its `.s` (`m68k-elf-gcc`; the flags are in each `
   audio frame that starts it.
 - **Loops** — a loop point per layer; `loop_layers.py`.
 - **DEC** — a steady rate in dB, up to 40 s, for instruments that die away.
+- **DEC TRACK** — a note's pitch sets how fast its DEC fades.
+- **One filter for the track** — with ENV at its centre and KEYT 0 the voices are mixed, then filtered
+  once.
+- **Room for eight** — a waiting note makes room at 32 % of a frame, not 25 %: eight voices ring
+  together.
 
 ---
 

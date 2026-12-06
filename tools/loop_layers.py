@@ -3,6 +3,7 @@
 rings on from the loop and the files are shorter.
 
     python3 loop_layers.py <set dir> <out dir> [--seconds 2.0] [--loop 0.5] [--preview NOTE]
+                                               [--loud-seconds 4.3] [--loud-from 5] [--settle 1.5]
 
 In:  a packed set (<NAME> <note>.wav + .ot, its layers the .ot's slices; pack_multiwav.py / pack_eti.py).
 Out: the same files, each layer [0, end) with a loop [start, end):
@@ -10,7 +11,13 @@ Out: the same files, each layer [0, end) with a loop [start, end):
   - inside the loop every third-octave band's own decay is taken out (each keeps the loop start's level), so the
     wrap has no step and the tone does not get duller along the loop and brighter again at the wrap (a pulse);
   - the loop's last quarter second (half the loop at most) is crossfaded into what came before its start;
-  - a note that has died away before SECONDS (the top octaves) loops earlier, while it still has a tone.
+  - a note that has died away before SECONDS (the top octaves) loops earlier, while it still has a tone;
+  - --loud-seconds: the loud layers loop later, once a hard strike's bite has died down into the smoother tone
+    it settles to (a loop holds the tone it is cut from): layers from --loud-from up step evenly from SECONDS
+    to LOUD SECONDS at the top layer;
+  - --settle S: on those layers the loop gets the tone the note would have S seconds later still: every band
+    falls on at its own rate against the strongest band's (the level stays), brought in over the 1.5 s before
+    the loop, so the bite goes on dying down to where the loop holds it.
   The .ot carries each slice's loop point and the file's LOOP attribute ON (a track's LOOP AUTO then loops it).
 --preview NOTE writes <out dir>/preview <NOTE> L<n>.wav instead: the layer as it was, a second of silence, then
   the looped layer held 10 s under a decay of the note's own rate (what the AMP page's DEC does on the unit)."""
@@ -55,12 +62,14 @@ def envelope(y, win):
     return np.sqrt((c[hi] - c[lo]) / np.maximum(hi - lo, 1))
 
 
-def flatten_bands(y, s, e, f0):
+def flatten_bands(y, s, e, f0, settle=0.0, lead=0):
     """the loop y[s:e] with each third-octave band's own decay taken out: a struck note's upper partials die away
     faster than its fundamental, so a loop levelled as a whole still gets duller along its length and brighter
     again at every wrap (a pulse at the loop's rate). Each band's level at the loop's end is brought to its
-    level at the start by a gain rising along the loop, at most 18 dB up or 6 dB down."""
-    n = e - s; c0 = min(s, int(0.2 * RATE)); c1 = min(len(y) - e, int(0.2 * RATE))
+    level at the start by a gain rising along the loop, at most 18 dB up or 6 dB down.
+    settle, lead: -> y[s - lead:e], each band down by what it would lose in SETTLE more seconds at its own rate
+    over the strongest band's (24 dB at most), the loss coming in evenly (in dB) over the lead."""
+    n = e - s; c0 = min(s, max(int(0.2 * RATE), lead)); c1 = min(len(y) - e, int(0.2 * RATE))
     x = y[s - c0:e + c1]; N = len(x)
     X = np.fft.rfft(x); f = np.fft.rfftfreq(N, 1 / RATE)
     lf = np.log2(np.maximum(f, 1.0))
@@ -68,19 +77,25 @@ def flatten_bands(y, s, e, f0):
     pos = np.clip((lf - lo) * 3, 0, nb - 1)                      # a band index, fractional
     win = int(min(max(0.06 * RATE, 6 * RATE / f0), n // 3))
     t = np.arange(n) / RATE
-    acc = np.zeros(n)
+    bands = []
     for b in range(nb):
         wgt = np.clip(1 - np.abs(pos - b), 0, 1)                 # triangles in log frequency: they sum to 1
         if not wgt.any(): continue
-        xb = np.fft.irfft(X * wgt, N)[c0:c0 + n]
+        xa = np.fft.irfft(X * wgt, N)[c0 - lead:c0 + n]; xb = xa[lead:]
         ra = np.sqrt((xb[:win] ** 2).mean()) + 1e-12; rb = np.sqrt((xb[-win:] ** 2).mean()) + 1e-12
         g = np.log(ra / rb) / ((n - win) / RATE)
         g = float(np.clip(g, np.log(10 ** (-6 / 20)) / t[-1], np.log(10 ** (18 / 20)) / t[-1]))
-        acc += xb * np.exp(g * t)
+        bands.append((xa, g, ra))
+    g0 = max(bands, key=lambda v: v[2])[1]                       # the strongest band's rate: the level's
+    acc = np.zeros(lead + n); u = np.arange(lead) / max(lead, 1)
+    for xa, g, _ in bands:
+        a = min(max(g - g0, 0.0) * settle, np.log(10 ** (24 / 20)))
+        acc[:lead] += xa[:lead] * np.exp(-a * u)
+        acc[lead:] += xa[lead:] * np.exp(g * t - a)
     return acc
 
 
-def loop_layer(y, f0, seconds, loop_s, xfade_s=0.08, xfade_long=0.25):
+def loop_layer(y, f0, seconds, loop_s, xfade_s=0.08, xfade_long=0.25, settle=0.0):
     """y: one layer (float). -> (out, loop start, decay rate in nepers / s, match 0..1)"""
     per = RATE / f0
     env = envelope(y, max(int(4 * per), 256))
@@ -114,9 +129,10 @@ def loop_layer(y, f0, seconds, loop_s, xfade_s=0.08, xfade_long=0.25):
         raise SystemExit("a layer too short for its loop")
     c, s, e = best
     out = y[:e].astype(np.float64).copy()
-    out[s:e] = flatten_bands(y.astype(np.float64), s, e, f0)     # every band's level held from the loop's start
+    lead = min(int(1.5 * RATE), max(s - int(0.3 * RATE), 0)) if settle else 0
+    out[s - lead:e] = flatten_bands(y.astype(np.float64), s, e, f0, settle, lead)   # every band's level held from the loop's start
     xf = min(int(xfade_long * RATE), (e - s) // 2, s)
-    pre = y[s - xf:s].astype(np.float64)                         # what the wrap must run into
+    pre = out[s - xf:s].copy()                                   # what the wrap must run into
     wgt = np.linspace(0, 1, xf, endpoint=False)
     out[e - xf:e] = out[e - xf:e] * (1 - wgt) + pre * wgt
     # what level ripple is left along the loop (beating partials, the crossfade): the loop's own envelope, as it
@@ -144,6 +160,8 @@ def main():
     ap = argparse.ArgumentParser(); ap.add_argument("src", type=pathlib.Path); ap.add_argument("dst", type=pathlib.Path)
     ap.add_argument("--seconds", type=float, default=2.0); ap.add_argument("--loop", type=float, default=0.5)
     ap.add_argument("--preview"); ap.add_argument("--bits", type=int, default=16)
+    ap.add_argument("--loud-seconds", type=float); ap.add_argument("--loud-from", type=int, default=5)
+    ap.add_argument("--settle", type=float, default=0.0)
     a = ap.parse_args()
     a.dst.mkdir(parents=True, exist_ok=True)
     total = 0; worst = 1.0
@@ -153,8 +171,13 @@ def main():
         m = midi_of(wav.stem); f0 = 440.0 * 2 ** ((m - 69) / 12)
         x = read_wav(wav)[1][:, 0]
         parts, sl, at, line = [], [], 0, []
-        for i, (st, en, _) in enumerate(read_ot(wav.with_suffix(".ot"))):
-            out, s, k, c = loop_layer(x[st:en], f0, a.seconds, a.loop)
+        ot = read_ot(wav.with_suffix(".ot"))
+        for i, (st, en, _) in enumerate(ot):
+            secs = a.seconds; loud = i + 1 >= a.loud_from
+            if a.loud_seconds and loud:
+                secs += (a.loud_seconds - a.seconds) * (i + 2 - a.loud_from) / (len(ot) + 1 - a.loud_from)
+            secs = min(secs, (en - st) / RATE - 0.15)
+            out, s, k, c = loop_layer(x[st:en], f0, secs, a.loop, settle=a.settle if loud else 0.0)
             worst = min(worst, c); line.append(f"{len(out) / RATE:.2f}s/{(len(out) - s) / RATE:.2f} {c:.3f}")
             if a.preview:
                 gap = np.zeros(RATE, np.float32)

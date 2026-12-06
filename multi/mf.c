@@ -925,9 +925,19 @@ static void fv_set(u32 t, int v) {
     U8(ST_AT(t, 5u)) = (u8)((u32)(v + 79) & 127u);
     part_edited();
 }
+/* ZR: DEC TRACK, how far a note's pitch sets its DEC fade (mf_dec_step): 0 none, 127 twice as fast an octave up
+ * from middle C and half as fast an octave down. In the track's STATIC PTCH byte (+0, stock's default 64, so an
+ * untouched track reads 0). Not in PERF's FILE setups. The window's last row (after INPUT: no row moves). */
+static u32 dk_get(u32 t) { return t > 7u || MACHINE(t) != 5u ? 0u : (U8(ST_AT(t, 0u)) + 128u - 64u) & 127u; }
+static void dk_set(u32 t, int v) {
+    if (v < 0) v = 0;
+    if (v > 127) v = 127;
+    U8(ST_AT(t, 0u)) = (u8)((u32)(v + 64) & 127u);
+    part_edited();
+}
 u32 mf_voices(u32 t) { return t < 8u && MACHINE(t) == 5u ? pf_get(t, PF_VOICES) : 8u; }
 /* Z1: the MULTI window's rows: PERF's, FIXED VEL, then the set's preferences (MULTIWAV.TXT), INPUT last */
-enum { R_AMP, R_FILT, R_CURVE, R_FIXED, R_KEYT, R_LAYERS, R_BOUNDS, R_MODE, R_SPLITS, R_TRIG, R_INPUT, R_N };
+enum { R_AMP, R_FILT, R_CURVE, R_FIXED, R_KEYT, R_LAYERS, R_BOUNDS, R_MODE, R_SPLITS, R_TRIG, R_INPUT, R_DKEY, R_N };
 #define R_MW R_LAYERS
 static u32 rows_n(void) { return w_screen == 2 ? R_N : w_screen ? pre_n + 1 : dir_n; }
 static const char *row_name(u32 r) {
@@ -1348,7 +1358,7 @@ void mw_st_loadmask_post(void) { ic_clear(); mw_reload(); }
  * FIXED VEL, and the set's preferences (Y1-Y9's MULTI PREFERENCES), seven at a time; INPUT last. */
 static void perf_draw(u32 s) {
     static const char *const rn[R_N] = {"AMP VEL", "FILT VEL", "VEL CURVE", "FIXED VEL", "KEYTRACK", "LAYERS", "BOUNDS",
-                                        "MODE", "VELOCITY SPLITS", "TRIG LAYER", "INPUT"};
+                                        "MODE", "VELOCITY SPLITS", "TRIG LAYER", "INPUT", "DEC TRACK"};
     static const char *const cv[4] = {"LIN", "SOFT", "HARD", "FIXED"};
     extern u8 mw_in_t, mw_in_vel, mw_in_layer;
     extern u32 mw_notes;
@@ -1378,6 +1388,7 @@ static void perf_draw(u32 s) {
         v[0] = 0;
         if (k == R_CURVE) cpy(v, cv[pf_get(t, PF_CURVE)], sizeof v);
         else if (k == R_FIXED) { u32 f = fv_get(t); if (f) *put_u(v, f) = 0; else cpy(v, "OFF", sizeof v); }
+        else if (k == R_DKEY) *put_u(v, dk_get(t)) = 0;
         else if (k < R_MW) *put_u(v, pf_get(t, k == R_KEYT ? PF_KEYT : k)) = 0;
         else if (k == R_INPUT) {                 /* Y9: the last note's velocity (after VEL CURVE) and its layer */
             if (mw_in_t != t || !mw_notes) *q++ = '-';
@@ -1960,6 +1971,7 @@ void mf_k_enc(u32 index, int delta) {
         w_note = 0;
         if (w_bar == 1 || w_bar == 3) return;
         if (!w_bar && w_sel == R_FIXED) { fv_set(w_t, (int)fv_get(w_t) + delta); w_draw(); return; }
+        if (!w_bar && w_sel == R_DKEY) { dk_set(w_t, (int)dk_get(w_t) + delta); w_draw(); return; }
         if (!w_bar && w_sel >= R_MW) { mw_turn(w_sel - R_MW, delta); return; }
         u32 i = w_bar == 2 ? PF_VOICES : w_sel == R_KEYT ? PF_KEYT : w_sel;
         int st = i == PF_CURVE || i == PF_VOICES ? (delta > 0 ? 1 : -1) : delta;
@@ -2693,6 +2705,64 @@ u32 mf_ak(u32 t, u32 owner) {
     }
     return ak_work(t, owner);
 }
+/* ZS: MIDI ROUTING's audio-step locks for a note (rt.c rt_locks: from the track's step back to the nearest step
+ * with a trig or a lock, up to 64 steps of four mask bytes each; with no trig on the audio track, every one of
+ * them: about 3 % of a note's frame on the unit). For a MIDI key the step is found at its press (mf_note_vel)
+ * and the arm (multi.s .arm_key, mf_rl) takes it when the pattern and the track's step are the press's and the
+ * press was under 20 ms ago; else, and for any other key, rt_locks walks in the frame as before. */
+extern void rt_locks(unsigned t) __attribute__((weak));
+extern volatile unsigned char rt_src_now __attribute__((weak));
+#define RL_TRK(p, t) (U32(0x46c82456u) + 0x8ed8u * (p) + 0x91au * (t))
+#define RL_NOW (*(volatile u32 *)0xfc07c00cu)        /* timer 3, 132 counts a microsecond */
+static volatile u8 rl_n[8] DATA, rl_step[8] DATA, rl_from[8] DATA, rl_pat[8] DATA;
+static volatile u32 rl_at[8] DATA;
+u32 mf_rl_hits DATA;                         /* the arms that took the press's step (the unit's look) */
+static u32 rl_len(u32 p, u32 trk) {
+    u32 len = U8(trk + 0x50u);
+    if (len < 1u || len > 64u) len = U8(U32(0x46c82456u) + 0x8ed8u * p + 0x8e53u);
+    if (len < 1u || len > 64u) len = 64u;
+    return len;
+}
+static u32 rl_from_now(u32 t, u32 len) {     /* the step the walk starts at, as rt_locks */
+    u32 s = U8(0x800064d0u + t);
+    if (rt_src_now < 8u) {
+        u32 m = U8(0x800064d8u + rt_src_now);
+        if (m == s + 1u || (s == len && m == 1u)) s = m;
+    }
+    if (s < 1u || s > len) s = 1u;
+    return s;
+}
+static void rl_pre(u32 t) {
+    if (t > 7u || !&rt_locks) return;
+    u32 p = U8(0x80000004u) & 15u, trk = RL_TRK(p, t), len = rl_len(p, trk), s = rl_from_now(t, len), f = 0;
+    u32 from = s;
+    const volatile u8 *m = (const volatile u8 *)trk;
+    for (u32 i = 0; i < len; i++) {
+        u32 b = 7u - (s - 1u) / 8u, bit = (s - 1u) % 8u;
+        if ((m[b] | m[8u + b] | m[16u + b] | m[24u + b]) >> bit & 1u) { f = s; break; }
+        s = s > 1u ? s - 1u : len;
+    }
+    rl_step[t] = (u8)f; rl_from[t] = (u8)from; rl_pat[t] = (u8)p; rl_at[t] = RL_NOW;
+    if (rl_n[t] < 8u) rl_n[t]++;             /* last: it publishes the rest */
+}
+void mf_rl(u32 t) {
+    if (!&rt_locks) return;
+    if (t < 8u && rl_n[t]) {
+        rl_n[t]--;
+        u32 p = U8(0x80000004u) & 15u, trk = RL_TRK(p, t);
+        if (p == rl_pat[t] && RL_NOW - rl_at[t] < 2640000u && rl_from_now(t, rl_len(p, trk)) == rl_from[t]) {
+            mf_rl_hits++;
+            u32 f = rl_step[t];
+            if (!f) return;
+            const volatile u8 *r = (const volatile u8 *)(trk + 0x59u + 32u * (f - 1u));
+            volatile u8 *st = (volatile u8 *)(0x46c7dfdau + 32u * t);
+            for (u32 k = 1; k < 31u; k++)
+                if (r[k] != 0xffu && st[k] == 0xffu) st[k] = r[k];
+            return;
+        }
+    }
+    rt_locks(t);
+}
 void mf_note_vel(u32 t, u32 owner) {
     vg_bump();
     if (t < 8u && owner >= 0x80u && owner < 0x100u) kvel[t][owner - 0x80u] = &rt_vel ? (u8)(rt_vel & 127u) : 0;
@@ -2701,6 +2771,7 @@ void mf_note_vel(u32 t, u32 owner) {
         ak_ok[t][owner - 0x80u] = 0;
         ak_pre[t][owner - 0x80u] = ak_work(t, owner);
         ak_ok[t][owner - 0x80u] = 1;
+        rl_pre(t);
     }
 }
 /* ZQ: DEC, a Rhodes-shaped fade (mu.c mu_env_step, E_DEC): the level above SUS falls by a share of itself a
@@ -2723,13 +2794,33 @@ static const u16 dec_tab[128] = {
     0x8e0c, 0x890c, 0x830c, 0xfc0d, 0xf10d, 0xe80d, 0xde0d, 0xd50d, 0xcd0d, 0xc50d, 0xbd0d, 0xb50d,
     0xae0d, 0xa70d, 0xa10d, 0x9a0d, 0x940d, 0x8e0d, 0x890d, 0x840d};
 static u16 dec_fr[64] DATA;
+/* ZR: DEC TRACK: the share for a voice's note, 2^(K (n - 60) / (127 * 12)) times DEC's, worked out when the
+ * voice's fade starts (the level full) or its DEC or key changes, and kept (dec_sh, for dec_sig = DEC | key << 8).
+ * A key with no note (a trig, 0xff) fades at DEC's own rate. */
+static u16 dec_sh[64] DATA, dec_sig[64] DATA;
+static u32 dec_share(u32 x, u32 v) {
+    static const u16 p16[16] = {256, 267, 279, 292, 304, 318, 332, 347, 362, 378, 395, 412, 431, 450, 470, 490};
+    u32 k = dec_tab[v], o = mu_env_note[x], K = dk_get(x >> 3);
+    if (!K || o == 0xffu) return k;
+    int n = o < 136u ? 36 + (int)o : (int)o - 0x80;
+    int q = (int)K * (n - 60) * 16 / 1524;                 /* sixteenths of an octave of rate */
+    int oct = q >= 0 ? q >> 4 : -((15 - q) >> 4);
+    u32 m = (k >> 8) * p16[q - 16 * oct] >> 8;
+    int e = (int)(k & 255u) - oct;
+    if (m > 255u) { m >>= 1; e--; }
+    if (e < 0 || (!e && m > 128u)) { m = 128; e = 0; }  /* half the level a chunk at most, as the table */
+    if (e > 18) e = 18;
+    return m << 8 | (u32)e;
+}
 u32 mf_dec_step(u32 x, u32 l, u32 sus, u32 v) {
     v &= 127u;
     if (!v || x > 63u) return 65536u;
     if (l <= sus) return 0;
     u32 d0 = l - sus;
     if (d0 < 33u) return d0;
-    u32 k = dec_tab[v], D = d0 << 14 | (dec_fr[x] & 0x3fffu);
+    u32 sig = v | (u32)mu_env_note[x] << 8;
+    if (l >= 65536u || dec_sig[x] != sig) { dec_sh[x] = (u16)dec_share(x, v); dec_sig[x] = (u16)sig; }
+    u32 k = dec_sh[x], D = d0 << 14 | (dec_fr[x] & 0x3fffu);
     u32 d = ((D >> 8) * (k >> 8)) >> (k & 255u);
     if (!d) d = 1;
     D -= d;

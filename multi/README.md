@@ -67,7 +67,7 @@ Every note has its own envelope, set on the AMP page.
 | Knob | What it does |
 |---|---|
 | LEVEL: ATK | Attack time: 0 instant, up to about 4.8 s. |
-| A: DEC | How fast a held note fades from full down to SUS, at a steady rate in dB: 60 dB in 0.6 s at 32, 3 s at 64, 13 s at 100, 40 s at 127. 0 is no decay stage. |
+| A: DEC | How fast a held note fades from full down to SUS, at a steady rate in dB: 60 dB in 0.6 s at 32, 3 s at 64, 13 s at 100, 40 s at 127. 0 is no decay stage. DEC TRACK on [PERF](#perf) sets how far a note's pitch changes the rate. |
 | B: SUS | The level a held note stays at (0-127). |
 | C: REL | Release time after the key is let go (2-127). |
 
@@ -102,11 +102,16 @@ sweeps alone.
 - How far a note's velocity opens the envelope is FILT VEL on [PERF](#perf).
 
 - The filter is mono: a stereo sample is summed before it.
-- **On the DSP (VOICE LINK).** On a MULTI track of tracks 1-4 with a side of the band on, every voice
+- **One filter for the track.** With ENV at its centre (64) and KEYT 0 every voice's filter is the
+  same one, so the voices are mixed as with no filter and the track's mix is filtered once
+  (`mflt_mix`): the filter costs one voice's whatever the voices, and it rings out after the last
+  voice stops. ENV or KEYT off those values gives every voice its own filter again. `mu_onef` 0 keeps
+  a filter a voice.
+- **On the DSP (VOICE LINK).** On a MULTI track of tracks 1-4 with a filter a voice, every voice
   goes to a slot in the DSP's Y memory before its filter and gain (host command $12, payload B); the
   DSP filters each slot and adds it to the track's block before the amp stage (`vl_mix`). A voice's
-  coefficients are sent only when they change. With the band fully open the voices are mixed on the
-  ColdFire as before. One such track a frame; tracks 5-8 filter on the ColdFire. `vl_dsp` (1 at
+  coefficients are sent only when they change. With the band fully open, or one filter for the track,
+  the voices are mixed on the ColdFire as before. One such track a frame; tracks 5-8 filter on the ColdFire. `vl_dsp` (1 at
   power-up) turns it off.
 - The values are saved with the Part, and a MULTI preset carries them.
 
@@ -180,6 +185,9 @@ turns the value. NO closes; SRC, AMP, LFO, FX1 or FX2 close it and open their pa
 - **FIXED VEL** OFF or 1-127: every note and trig plays at this velocity.
 - **KEYTRACK** 0-127: MULTIFILTER's KEYT, the same value.
 - **LAYERS** to **INPUT**: the loaded set's layer settings (below).
+- **DEC TRACK** 0-127, the last row: how far a note's pitch sets its DEC fade. 0: every note fades at
+  DEC's rate. 127: a note an octave above middle C fades twice as fast, an octave below half as fast.
+  About 95 follows a Rhodes. Saved with the Part; not in FILE's setups.
 
 Velocity comes from a MIDI track's notes through MIDI ROUTING; the panel's keys and the trigs play
 full. The values down to KEYTRACK are saved with the Part.
@@ -236,8 +244,9 @@ several times that in its one frame.
 - **Pacing.** Every key goes through a queue (eight keys a track) and is started in a frame that was
   entered on time, so a chord's keys don't pile their costs into one frame. A key waits 24 frames at
   most.
-- **Room for a note.** With MULTI's last block over 25 % of a frame, the track's quietest releasing
-  voice fades before a waiting key starts.
+- **Room for a note.** With MULTI's last block over 32 % of a frame (25 % while VOICE LINK filters
+  the voices one by one), the track's quietest releasing voice fades before a waiting key starts;
+  with none releasing, the quietest past its attack.
 - **A note that needs a sounding voice** waits for it: the quietest fades over 12 blocks and the key
   starts when a voice is free.
 - **The late-frame guard.** A frame entered more than 60 µs late fades a releasing voice, the quietest
@@ -247,7 +256,7 @@ several times that in its one frame.
 - A key's velocity layer and its pitch (the file and PTCH, or a single cycle's octave copy) are worked
   out when the key is pressed, in the MIDI task, and taken by the frame that starts the note.
 
-What costs most: MULTIFILTER at 24 dB with both sides on, notes far from their file (they are
+What costs most: MULTIFILTER with ENV or KEYT on (a filter a voice), at 24 dB with both sides on, notes far from their file (they are
 resampled), stereo samples, and long releases under fast playing.
 
 ## Limits
