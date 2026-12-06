@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Loop points for a MULTIWAV set: every layer cut to about SECONDS with a loop at its end, so a held note
+rings on from the loop and the files are shorter.
+
+    python3 loop_layers.py <set dir> <out dir> [--seconds 2.0] [--loop 0.5] [--preview NOTE]
+
+In:  a packed set (<NAME> <note>.wav + .ot, its layers the .ot's slices; pack_multiwav.py / pack_eti.py).
+Out: the same files, each layer [0, end) with a loop [start, end):
+  - the loop is a whole number of the note's periods, its length and place picked where the wave repeats best;
+  - inside the loop the note's own decay is taken out (the level stays the loop start's), so the wrap has no step;
+  - the loop's last XFADE is crossfaded into what came before its start, so the wrap has no click;
+  - a note that has died away before SECONDS (the top octaves) loops earlier, while it still has a tone.
+  The .ot carries each slice's loop point and the file's LOOP attribute ON (a track's LOOP AUTO then loops it).
+--preview NOTE writes <out dir>/preview <NOTE> L<n>.wav instead: the layer as it was, a second of silence, then
+  the looped layer held 10 s under a decay of the note's own rate (what the AMP page's DEC does on the unit)."""
+import argparse, pathlib, struct, sys
+import numpy as np
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from pack_multiwav import RATE, read_wav, write_wav
+
+NOTES = "C C# D D# E F F# G G# A A# B".split()
+
+
+def midi_of(name):                       # MULTI's names: C3 = 48
+    n = name.split()[-1]
+    pc = NOTES.index(n[:-1]); return 12 * (int(n[-1]) + 1) + pc
+
+
+def read_ot(p):
+    b = p.read_bytes(); n = struct.unpack(">I", b[826:830])[0]
+    return [struct.unpack(">III", b[58 + 12 * i:70 + 12 * i]) for i in range(n)]
+
+
+def ot_bytes(frames, slices, loop=True):
+    """pack_multiwav's, with each slice's loop point and the file's loop mode"""
+    tempo24 = 120 * 24
+    bars100 = round(frames * tempo24 * 100 / (RATE * 60 * 4 * 24))
+    d = bytearray(b"FORM\0\0\0\0DPS1SMPA\0\0\0\0")
+    d += struct.pack(">HBIIIIIHBIII", 2, 1, tempo24, bars100, bars100, 0, 1 if loop else 0, 48, 0xFF, 0, frames, 0)
+    for i in range(64):
+        st, en, lp = slices[i] if i < len(slices) else (0, 0, 0)
+        d += struct.pack(">III", st, en, lp)
+    d += struct.pack(">I", len(slices))
+    d += struct.pack(">H", sum(d[20:]) & 0xFFFF)
+    assert len(d) == 832
+    return bytes(d)
+
+
+def envelope(y, win):
+    """RMS over win samples, centred"""
+    c = np.cumsum(np.concatenate([[0.0], y.astype(np.float64) ** 2]))
+    h = win // 2
+    i = np.arange(len(y)); lo = np.clip(i - h, 0, len(y)); hi = np.clip(i + h, 0, len(y))
+    return np.sqrt((c[hi] - c[lo]) / np.maximum(hi - lo, 1))
+
+
+def loop_layer(y, f0, seconds, loop_s, xfade_s=0.08):
+    """y: one layer (float). -> (out, loop start, decay rate in nepers / s, match 0..1)"""
+    per = RATE / f0
+    env = envelope(y, max(int(4 * per), 256))
+    ref = env[int(0.05 * RATE):int(0.3 * RATE)].max()
+    # the loop's end: SECONDS, or earlier where the note is 30 dB under its early level (the top octaves)
+    end_t = int(seconds * RATE)
+    low = np.nonzero(env[int(0.3 * RATE):] < ref * 10 ** (-30 / 20))[0]
+    if len(low): end_t = min(end_t, int(0.3 * RATE) + int(low[0]))
+    end_t = max(end_t, int(0.45 * RATE))
+    ll = min(int(loop_s * RATE), end_t // 2)
+    xf = min(int(xfade_s * RATE), ll // 3)
+    # the decay around the loop, a line through log(env)
+    a0, a1 = max(end_t - 2 * ll, int(0.1 * RATE)), min(end_t + ll, len(y) - 1)
+    t = np.arange(a0, a1); k = -np.polyfit(t / RATE, np.log(env[a0:a1] + 1e-9), 1)[0]
+    k = max(k, 0.0)
+    # the loop's start a loop's length before that; its end where the wave best repeats the start's (the note's
+    # real period is not the name's: a few cents over 60 periods is many samples), within 1.5 periods either way
+    best = None
+    w = int(max(0.05 * RATE, 8 * per)); span = int(1.5 * per) + 2
+    for s in (end_t - ll, end_t - ll - int(0.05 * RATE), end_t - ll + int(0.05 * RATE)):
+        if s - xf < 0 or s + ll + span + w > len(y): continue
+        p = y[s - xf:s + w].astype(np.float64)
+        lo = s + ll - span
+        seg = y[lo - xf:lo + 2 * span + w].astype(np.float64)
+        cc = np.correlate(seg, p, "valid")
+        c2 = np.cumsum(np.concatenate([[0.0], seg ** 2])); nrm = np.sqrt(c2[len(p):] - c2[:-len(p)])
+        cc = cc / (nrm[:len(cc)] * np.linalg.norm(p) + 1e-12)
+        j = int(cc.argmax())
+        if best is None or cc[j] > best[0]: best = (float(cc[j]), s, lo + j)
+    if best is None:
+        raise SystemExit("a layer too short for its loop")
+    c, s, e = best
+    out = y[:e].astype(np.float64).copy()
+    out[s:e] *= np.exp(k * (np.arange(e - s)) / RATE)          # the level held from the loop's start
+    pre = y[s - xf:s].astype(np.float64)                         # what the wrap must run into
+    wgt = np.linspace(0, 1, xf, endpoint=False)
+    out[e - xf:e] = out[e - xf:e] * (1 - wgt) + pre * wgt
+    return out.astype(np.float32), s, k, c
+
+
+def held(out, s, k, secs):
+    """the looped layer as the unit plays a held key, under a decay of the note's own rate from the loop on"""
+    n = int(secs * RATE); loop = out[s:]
+    reps = -(-(n - len(out)) // len(loop))
+    x = np.concatenate([out] + [loop] * max(reps, 0))[:n]
+    t = np.arange(n) / RATE
+    x[len(out):] *= np.exp(-k * (t[len(out):] - len(out) / RATE)) * np.exp(-k * (len(out) - s) / RATE)
+    # inside the first pass of the loop the level is flat where the note's own fell: the same fall, put back
+    x[s:len(out)] *= np.exp(-k * (np.arange(len(out) - s)) / RATE)
+    return x
+
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument("src", type=pathlib.Path); ap.add_argument("dst", type=pathlib.Path)
+    ap.add_argument("--seconds", type=float, default=2.0); ap.add_argument("--loop", type=float, default=0.5)
+    ap.add_argument("--preview"); ap.add_argument("--bits", type=int, default=16)
+    a = ap.parse_args()
+    a.dst.mkdir(parents=True, exist_ok=True)
+    total = 0; worst = 1.0
+    for wav in sorted(a.src.glob("*.wav")):
+        note = wav.stem.split()[-1]
+        if a.preview and note != a.preview: continue
+        m = midi_of(wav.stem); f0 = 440.0 * 2 ** ((m - 69) / 12)
+        x = read_wav(wav)[1][:, 0]
+        parts, sl, at, line = [], [], 0, []
+        for i, (st, en, _) in enumerate(read_ot(wav.with_suffix(".ot"))):
+            out, s, k, c = loop_layer(x[st:en], f0, a.seconds, a.loop)
+            worst = min(worst, c); line.append(f"{len(out) / RATE:.2f}s/{(len(out) - s) / RATE:.2f} {c:.3f}")
+            if a.preview:
+                gap = np.zeros(RATE, np.float32)
+                write_wav(a.dst / f"preview {note} L{i + 1}.wav", np.concatenate([x[st:en], gap, held(out, s, k, 10.0)]), 16)
+            parts.append(out); sl.append((at, at + len(out), at + s)); at += len(out)
+        print(f"{wav.stem}: " + "  ".join(line), flush=True)
+        if not a.preview:
+            y = np.concatenate(parts); out_p = a.dst / wav.name
+            write_wav(out_p, y, a.bits); out_p.with_suffix(".ot").write_bytes(ot_bytes(len(y), sl))
+            total += out_p.stat().st_size
+    if not a.preview:
+        t = a.src / "MULTIWAV.TXT"
+        if t.exists(): (a.dst / "MULTIWAV.TXT").write_text(t.read_text())
+        print(f"{total / 2**20:.1f} MB; the worst loop match {worst:.3f}")
+
+
+if __name__ == "__main__":
+    main()

@@ -14,6 +14,9 @@ rt_send:
     move.l 8(%sp),-(%sp)        /* len */
     move.l %d7,-(%sp)           /* the producer's track (meaningful at the note-on sites) */
     move.l 12(%sp),-(%sp)       /* the producer's return address */
+    movea.l 12(%sp),%a0         /* X1: the note's velocity, for MULTI's VEL > LEVEL (mf.c) */
+    move.b 2(%a0),%d0
+    move.b %d0,rt_vel
     jsr rt_route
     lea 16(%sp),%sp
     tst.l %d0
@@ -27,6 +30,9 @@ rt_send_live:
     move.l 8(%sp),-(%sp)
     move.l %d5,-(%sp)           /* the live note's MIDI track */
     move.l 12(%sp),-(%sp)
+    movea.l 12(%sp),%a0         /* X1: the note's velocity, for MULTI's VEL > LEVEL (mf.c) */
+    move.b 2(%a0),%d0
+    move.b %d0,rt_vel
     jsr rt_route
     lea 16(%sp),%sp
     tst.l %d0
@@ -45,6 +51,9 @@ f3_page_send:
     andi.l #7,%d0
     move.l %d0,-(%sp)
     pea 0x4009ea9a
+    movea.l 12(%sp),%a0         /* X1: the note's velocity, for MULTI's VEL > LEVEL (mf.c) */
+    move.b 2(%a0),%d0
+    move.b %d0,rt_vel
     jsr rt_route
     lea 16(%sp),%sp
     tst.l %d0
@@ -178,12 +187,43 @@ rt_draw:
 /* Detours at stock's MIDI IN note-on (0x4000e018) and note-off (0x4000db98) entries (8 bytes each:
  * `lea -44(%sp),%sp` ; `movem.l %d2-%d7/%a2-%a6,(%sp)`), the message at 4(sp): rt_midi_in (rt.c) plays a
  * routed MIDI track's audio tracks, then stock runs as before. d0 d1 a0 a1 are free at the entry. */
-    .global rt_in_on,rt_in_off,rt_map_notes
+    .global rt_in_on,rt_in_off,rt_map_notes,rt_in_cc
 /* stock's note-on / note-off call of its channel map builder (0x40001854), then rt_map_fix. */
+/* X1, a test build's: the last 64 messages at stock's MIDI IN note-on (tag 1) and note-off (tag 2)
+ * entries, 4 bytes each (status, note, velocity, tag), rt_li the count; read over USB after a hang. */
+    .global rt_ring,rt_li
+rt_log:
+    move.l rt_li,%d0
+    andi.l #63,%d0
+    lsl.l #2,%d0
+    lea rt_ring,%a1
+    adda.l %d0,%a1
+    move.b %d1,3(%a1)
+    move.b (%a0),%d0
+    move.b %d0,(%a1)
+    move.b 1(%a0),%d0
+    move.b %d0,1(%a1)
+    move.b 2(%a0),%d0
+    move.b %d0,2(%a1)
+    addq.l #1,rt_li
+    rts
 rt_map_notes:
     jsr 0x40001854
     jmp rt_map_fix
+rt_in_cc:                                     | ZE: stock's CC handler entry 0x4000e79c: rt_cc_in (SUSTAIN), then stock
+    move.l 4(%sp),-(%sp)
+    jsr rt_cc_in
+    addq.l #4,%sp
+    link.w %fp,#-44
+    movem.l %d2-%d7/%a2-%a5,(%sp)
+    jmp 0x4000e7a4
 rt_in_on:
+    movea.l 4(%sp),%a0
+    moveq #1,%d1
+    bsr.w rt_log
+    movea.l 4(%sp),%a0
+    move.b 2(%a0),%d0
+    move.b %d0,rt_vel
     move.l 4(%sp),-(%sp)
     jsr rt_midi_in
     addq.l #4,%sp
@@ -191,6 +231,9 @@ rt_in_on:
     movem.l %d2-%d7/%a2-%a6,(%sp)
     jmp 0x4000e020
 rt_in_off:
+    movea.l 4(%sp),%a0
+    moveq #2,%d1
+    bsr.w rt_log
     move.l 4(%sp),-(%sp)
     jsr rt_midi_in
     addq.l #4,%sp
@@ -1403,127 +1446,278 @@ rt_route:
 	jra .Lrt_269
 	.align	2
 	.globl	rt_midi_in
+| ZE: rt_midi_in, rt_cc_in, rt_off_note from rt.c, m68k-elf-gcc 16 -mcpu=54455 -O2 -fomit-frame-pointer -fno-partial-inlining
 rt_midi_in:
-	lea (-28,%sp),%sp
+	lea (-40,%sp),%sp
 	moveq #15,%d0
-	movem.l #3196,(%sp)
-	move.l 32(%sp),%a0
-	moveq #127,%d2
-	move.b (%a0),%d3
-	move.b 1(%a0),%d5
-	move.l %d3,%d1
-	and.l #240,%d1
-	and.l %d0,%d3
-	and.l %d2,%d5
-	cmp.l #144,%d1
-	jeq .Lrt_271
-	cmp.l #128,%d1
-	jeq .Lrt_273
-.Lrt_270:
-	movem.l (%sp),#3196
-	lea (28,%sp),%sp
+	movem.l #1052,(%sp)
+	move.l 44(%sp),%a0
+	moveq #127,%d3
+	move.b (%a0),%d1
+	move.b 1(%a0),%d4
+	and.l %d1,%d0
+	move.l %d1,%d2
+	and.l #240,%d2
+	and.l %d4,%d3
+	move.l %d0,%a1
+	move.l %d0,%d1
+	cmp.l #144,%d2
+	jeq .Lrtmi_340
+	cmp.l #128,%d2
+	jeq .Lrtmi_342
+.Lrtmi_339:
+	movem.l (%sp),#1052
+	lea (40,%sp),%sp
 	rts
-.Lrt_273:
-	lsl.l #7,%d3
+.Lrtmi_340:
+	tst.b 2(%a0)
+	jne .Lrtmi_343
+.Lrtmi_342:
+	lea rt_sus,%a0
+	tst.b (%a0,%d1.l)
+	jeq .Lrtmi_344
+	move.l %a1,%d0
+	move.l %d3,%a0
+	lsl.l #7,%d0
+	add.l #rt_on,%a0
+	tst.b (%a0,%d0.l)
+	jeq .Lrtmi_339
+	moveq #31,%d0
+	lsr.l #5,%d3
+	and.l %d4,%d0
+	lea rt_sush,%a0
+	move.l %d3,%a2
+	lea (%a2,%d1.l*4),%a1
+	moveq #1,%d1
+	movem.l (%sp),#1052
+	lsl.l %d0,%d1
+	or.l %d1,(%a0,%a1.l*4)
+	lea (40,%sp),%sp
+	rts
+.Lrtmi_343:
+	moveq #31,%d0
+	and.l %d4,%d0
+	move.l %d3,%d2
+	lsr.l #5,%d2
+	lea rt_sush,%a1
+	move.l %d2,%a0
+	moveq #1,%d2
+	lea (%a0,%d1.l*4),%a0
+	lsl.l %d0,%d2
+	not.l %d2
+	and.l %d2,(%a1,%a0.l*4)
+	moveq #3,%d2
+	move.l 1187521622,%a0
+	move.b -2147483645,%d0
+	and.l %d2,%d0
+	move.l #6322,%d2
+	muls.l %d2,%d0
+	add.l %d0,%a0
+	tst.l -2147483630
+	jeq .Lrtmi_347
+	mvz.b -2147483577,%d0
+	cmp.l %d0,%d1
+	jeq .Lrtmi_357
+.Lrtmi_347:
+	moveq #8,%d0
+	add.l #586338,%a0
+	move.l %d0,32(%sp)
+	move.l %d1,%a2
+	addq.l #1,%a2
+	lea rt_v,%a1
+	clr.l %d0
+	move.l %a2,36(%sp)
+.Lrtmi_350:
+	cmp.l 32(%sp),%d0
+	jeq .Lrtmi_348
+	mvz.b (%a0),%d2
+	cmp.l 36(%sp),%d2
+	jne .Lrtmi_349
+.Lrtmi_348:
+	move.l 96(%a1),%a2
+	tst.l (%a2)
+	jeq .Lrtmi_349
+	move.l (%a1),%a2
+	tst.b 3(%a2)
+	jne .Lrtmi_358
+.Lrtmi_349:
+	addq.l #1,%d0
+	addq.l #4,%a1
+	lea (36,%a0),%a0
+	moveq #8,%d2
+	cmp.l %d0,%d2
+	jne .Lrtmi_350
+.Lrtmi_359:
+	movem.l (%sp),#1052
+	lea (40,%sp),%sp
+	rts
+.Lrtmi_344:
+	move.l %d3,-(%sp)
+	move.l %d1,-(%sp)
+	jsr rt_off_note
+	addq.l #8,%sp
+	movem.l (%sp),#1052
+	lea (40,%sp),%sp
+	rts
+.Lrtmi_358:
+	move.l %d3,-(%sp)
+	moveq #8,%d2
+	move.l %d1,-(%sp)
+	move.l %d0,-(%sp)
+	move.l %d0,36(%sp)
+	move.l %d1,40(%sp)
+	move.l %a0,32(%sp)
+	move.l %a1,28(%sp)
+	jsr rt_on_note
+	lea (12,%sp),%sp
+	move.l 20(%sp),%a0
+	move.l 16(%sp),%a1
+	addq.l #4,%a1
+	move.l 24(%sp),%d0
+	addq.l #1,%d0
+	lea (36,%a0),%a0
+	move.l 28(%sp),%d1
+	cmp.l %d0,%d2
+	jne .Lrtmi_350
+	jra .Lrtmi_359
+.Lrtmi_357:
+	move.b -2147483648,%d0
+	moveq #7,%d2
+	add.l #586338,%a0
+	move.l %d1,%a2
+	addq.l #1,%a2
+	lea rt_v,%a1
+	move.l %a2,36(%sp)
+	and.l %d0,%d2
+	clr.l %d0
+	move.l %d2,32(%sp)
+	jra .Lrtmi_350
+	.align	2
+	.globl	rt_cc_in
+rt_cc_in:
+	lea (-12,%sp),%sp
+	move.l %d3,-(%sp)
+	move.l %d2,-(%sp)
+	move.l 24(%sp),%a0
+	move.b (%a0),%d0
+	move.l %d0,%d1
+	and.l #240,%d1
+	cmp.l #176,%d1
+	jne .Lrtcc_319
+	mvz.b 1(%a0),%d1
+	moveq #64,%d2
+	cmp.l %d1,%d2
+	jeq .Lrtcc_336
+.Lrtcc_319:
+	move.l (%sp)+,%d2
+	move.l (%sp)+,%d3
+	lea (12,%sp),%sp
+	rts
+.Lrtcc_336:
+	moveq #15,%d1
+	and.l %d0,%d1
+	mvz.b 2(%a0),%d2
+	moveq #63,%d0
+	lea rt_sus,%a0
+	move.l %d1,%d3
+	move.l %d1,12(%sp)
+	cmp.l %d2,%d0
+	jcs .Lrtcc_337
+	move.l 12(%sp),%d2
+	tst.b (%a0,%d2.l)
+	jeq .Lrtcc_319
+	clr.b %d3
+	lsl.l #4,%d1
+	clr.l 8(%sp)
+	move.b %d3,(%a0,%d2.l)
+	move.l %d1,%a0
+	add.l #rt_sush,%a0
+	move.l %a0,16(%sp)
+.Lrtcc_325:
+	move.l 16(%sp),%a1
+	addq.l #4,%a1
+	move.l -4(%a1),%d2
+	move.l %a1,16(%sp)
+	subq.l #4,%a1
+	clr.l (%a1)+
+	tst.l %d2
+	jeq .Lrtcc_322
+	move.l 8(%sp),%d3
+.Lrtcc_324:
+	btst #0,%d2
+	jne .Lrtcc_338
+.Lrtcc_323:
+	lsr.l #1,%d2
+	addq.l #1,%d3
+	btst #0,%d2
+	jeq .Lrtcc_323
+.Lrtcc_338:
+	move.l %d3,-(%sp)
+	lsr.l #1,%d2
+	move.l 16(%sp),-(%sp)
+	jsr rt_off_note
+	addq.l #8,%sp
+	addq.l #1,%d3
+	tst.l %d2
+	jne .Lrtcc_324
+.Lrtcc_322:
+	moveq #32,%d0
+	add.l %d0,8(%sp)
+	move.l 8(%sp),%d1
+	cmp.l #128,%d1
+	jne .Lrtcc_325
+	move.l (%sp)+,%d2
+	move.l (%sp)+,%d3
+	lea (12,%sp),%sp
+	rts
+.Lrtcc_337:
+	moveq #1,%d1
+	move.b %d1,(%a0,%d3.l)
+	move.l (%sp)+,%d2
+	move.l (%sp)+,%d3
+	lea (12,%sp),%sp
+	rts
+	.align	2
+rt_off_note:
+	lea (-16,%sp),%sp
+	movem.l #1052,(%sp)
+	mvz.w 22(%sp),%d4
 	lea rt_on,%a0
-	add.l %d3,%d5
-	mvz.b (%a0,%d5.l),%d3
+	lsl.l #7,%d4
+	add.l 24(%sp),%d4
+	mvz.b (%a0,%d4.l),%d3
 	tst.l %d3
-	jeq .Lrt_270
+	jeq .Lrtof_87
 	clr.l %d2
-	lea rt_stop,%a3
+	lea rt_stop,%a2
+.Lrtof_86:
 	btst %d2,%d3
-	jne .Lrt_297
-.Lrt_275:
+	jne .Lrtof_94
 	addq.l #1,%d2
 	moveq #8,%d0
 	cmp.l %d2,%d0
-	jeq .Lrt_270
-.Lrt_296:
-	btst %d2,%d3
-	jeq .Lrt_275
-.Lrt_297:
-	move.l %d5,-(%sp)
+	jne .Lrtof_86
+.Lrtof_95:
+	lea rt_osrc,%a0
+	mvz.b (%a0,%d4.l),%d0
+	movem.l (%sp),#1052
+	lea (16,%sp),%sp
+	rts
+.Lrtof_94:
+	move.l %d4,-(%sp)
 	move.l %d2,-(%sp)
-	jsr (%a3)
+	jsr (%a2)
 	addq.l #8,%sp
 	addq.l #1,%d2
 	moveq #8,%d0
 	cmp.l %d2,%d0
-	jne .Lrt_296
-	jra .Lrt_270
-.Lrt_271:
-	tst.b 2(%a0)
-	jeq .Lrt_273
-	move.l 1187521622,%a2
-	moveq #3,%d2
-	move.b -2147483645,%d0
-	move.l -2147483630,%d1
-	and.l %d2,%d0
-	move.l #6322,%d2
-	muls.l %d2,%d0
-	add.l %d0,%a2
-	tst.l %d1
-	jeq .Lrt_282
-	move.b -2147483577,%d0
-	mvz.b %d0,%d0
-	cmp.l %d3,%d0
-	jeq .Lrt_298
-.Lrt_282:
-	move.l %d3,%d6
-	moveq #8,%d4
-	add.l #586338,%a2
-	lea rt_v,%a3
-	clr.l %d2
-	addq.l #1,%d6
-.Lrt_280:
-	cmp.l %d4,%d2
-	jeq .Lrt_278
-	move.b (%a2),%d0
-	mvz.b %d0,%d0
-	cmp.l %d0,%d6
-	jne .Lrt_279
-.Lrt_278:
-	move.l 96(%a3),%a0
-	tst.l (%a0)
-	jeq .Lrt_279
-	move.l (%a3),%a0
-	tst.b 3(%a0)
-	jne .Lrt_299
-.Lrt_279:
-	addq.l #1,%d2
-	addq.l #4,%a3
-	lea (36,%a2),%a2
-	moveq #8,%d0
-	cmp.l %d2,%d0
-	jne .Lrt_280
-.Lrt_300:
-	movem.l (%sp),#3196
-	lea (28,%sp),%sp
+	jne .Lrtof_86
+	jra .Lrtof_95
+.Lrtof_87:
+	movem.l (%sp),#1052
+	moveq #-1,%d0
+	lea (16,%sp),%sp
 	rts
-.Lrt_299:
-	move.l %d5,-(%sp)
-	move.l %d3,-(%sp)
-	move.l %d2,-(%sp)
-	jsr rt_on_note
-	lea (12,%sp),%sp
-	addq.l #1,%d2
-	addq.l #4,%a3
-	lea (36,%a2),%a2
-	moveq #8,%d0
-	cmp.l %d2,%d0
-	jne .Lrt_280
-	jra .Lrt_300
-.Lrt_298:
-	move.b -2147483648,%d4
-	moveq #7,%d0
-	add.l #586338,%a2
-	move.l %d3,%d6
-	clr.l %d2
-	lea rt_v,%a3
-	addq.l #1,%d6
-	and.l %d0,%d4
-	jra .Lrt_280
 	.align	2
 	.globl	rt_map_fix
 rt_map_fix:
@@ -2161,6 +2355,13 @@ rt_inview:
 	.balign 2
 rt_fb:
 	.fill 4,1,0
+	.globl	rt_sus
+rt_sus:
+	.fill	16,1,0
+	.globl	rt_sush
+	.align	2
+rt_sush:
+	.fill	256,1,0
 	.globl	rt_held
 rt_held:
 	.fill	8,1,0
@@ -2208,5 +2409,13 @@ rt_chan:
 	.globl	rt_note
 rt_note:
 	.ascii	"\377\377\377\377\377\377\377\377"
+	.globl	rt_vel
+rt_vel:
+	.byte	127
+	.balign 4
+rt_li:
+	.long	0
+rt_ring:
+	.fill	256,1,0
 	.weak	mu_is_ms
 	.weak	mu_note

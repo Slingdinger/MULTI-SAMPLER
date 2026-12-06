@@ -15,7 +15,8 @@ A multisampler for the Octatrack MKI/MKII (OS 1.40C), built as two
 > **Unofficial, and a work in progress.** A community project, not affiliated with or endorsed by
 > Elektron. No Elektron code is in this repo: you build it into your own copy of the OS. It plays on
 > its author's MKI and is still being tuned for CPU load; the newest changes are tested only in
-> octabam's emulator. See [Known issues](#known-issues). Back up your card first.
+> octabam's emulator. The PERF window and the LAYERS table's SET row are due a redesign and will
+> change. See [Known issues](#known-issues). Back up your card first.
 
 ---
 
@@ -27,7 +28,8 @@ A multisampler for the Octatrack MKI/MKII (OS 1.40C), built as two
 - [The filter: MULTIFILTER](#the-filter-multifilter)
 - [Sets and presets](#sets-and-presets)
 - [MULTIWAV: velocity layers](#multiwav-velocity-layers)
-- [MULTI PREFERENCES](#multi-preferences)
+- [Loops](#loops)
+- [Playing settings: PERF](#playing-settings-perf)
 - [Set requirements](#set-requirements)
 - [CPU load](#cpu-load)
 - [Known issues](#known-issues)
@@ -55,8 +57,8 @@ A multisampler for the Octatrack MKI/MKII (OS 1.40C), built as two
 
 ![A MULTI track](images/02-playback-multi.png)
 
-*A MULTI track's PLAYBACK page: `M` on its tab, PTCH, STRT and RATE, and **SET** on knob E with the
-loaded set's name (CHOIR). Push E for the MULTI window.*
+*A MULTI track's PLAYBACK page: `M` on its tab, PTCH, STRT and RATE, **PERF** on knob C and **SET** on
+knob E. Push E for the sets, push C for the [playing settings](#playing-settings-perf).*
 
 ![The MULTI window](images/03-multi-sets.png)
 
@@ -66,8 +68,9 @@ loaded set's name (CHOIR). Push E for the MULTI window.*
 
 ## How it plays
 
-- **Eight voices a track.** A new note takes a free voice. With none free it takes the quietest
-  one, a voice in its release before a held one, so a melody doesn't cut a held chord.
+- **Eight voices a track.** A new note takes a free voice. With none free the quietest one fades
+  in a few milliseconds and the note starts as it ends, a voice in its release before a held one, so
+  a melody doesn't cut a held chord. VOICES on [PERF](#playing-settings-perf) sets fewer, down to 1.
 - **Each voice its own file.** The note picks the nearest-note file of the set and plays it with a
   PTCH lock, at most ±12 semitones from that file.
 - **The whole keyboard.** A note further than 12 semitones from every file plays the nearest file
@@ -77,6 +80,12 @@ loaded set's name (CHOIR). Push E for the MULTI window.*
 - **Each voice its own speed.** A chord under a high note costs each voice only its own pitch.
 - **Cheap when every key is sampled.** A note with its own file plays at its own speed, so the voice
   is copied straight into the mix. Notes between files are resampled.
+- **Velocity.** Notes from a MIDI track carry their velocity: it can set a note's level, how far
+  MULTIFILTER's envelope opens, and which [velocity layer](#multiwav-velocity-layers) plays
+  ([PERF](#playing-settings-perf)). The panel's keys and the trigs play full.
+- **Sustain pedal.** CC 64 on a routed MIDI track's channel holds its notes until the pedal is let up.
+- **Loops.** A looped sample rings for as long as its key is held, and DEC fades it
+  ([Loops](#loops)).
 - **Mix:** every voice at -12 dB however many sound, so a note keeps its level as others join. The
   mix clips, never wraps, past full scale. A note that takes a sounding voice doesn't click.
 - **Pitch modulation** (an LFO on PTCH, the PTCH knob) bends every sounding voice together.
@@ -112,13 +121,14 @@ note never restarts the others.
 | Knob | What it does |
 |---|---|
 | LEVEL: **ATK** | Attack time, 0 (instant) to about 4.8 s. On this page LEVEL is ATK; the track's level is LEVEL on the other pages. |
-| A: **DEC** | Decay time down to SUS. |
+| A: **DEC** | How fast a held note fades down to SUS. The fade runs at a steady rate in dB, as a struck tine or string dies away: 60 dB in 0.6 s at 32, 3 s at 64, 13 s at 100, 40 s at 127. 0 is no decay stage. |
 | B: **SUS** | The level a held note stays at. |
 | C: **REL** | Release time after the key is let go. |
 | D: **VOL**, E: **BAL** | As stock. |
-| F | A reading of MULTI's load, not a knob (see [CPU load](#cpu-load)). |
+| F | Blank. |
 
-A track turned MULTI starts with ATK 0, DEC 0, SUS 127, REL 2.
+A track turned MULTI starts with ATK 0, DEC 0, SUS 127, REL 2. For a looped piano or Rhodes set,
+start from SUS 0 and DEC about 110: a held note then dies away over about 20 seconds.
 
 ---
 
@@ -129,43 +139,40 @@ filter and filter envelope. A new note starts its own sweep and leaves the held 
 
 ![MULTIFILTER](images/06-multifilter.png)
 
-*FX1 on a MULTI track. The arrows under BASE, WDTH and ENV mean the knob can be clicked (pushed and let
-go without a turn).*
+*FX1 on a MULTI track. The arrows under BASE and WDTH mean the knob can be clicked (pushed and let go
+without a turn).*
 
 | Knob | Main page | SETUP page |
 |---|---|---|
 | LEVEL | **ATK** of the filter envelope | |
-| A | **DEC** | **VEL**: velocity added to ENV |
-| B | **SUS** | **HPQ**: the highpass's resonance |
-| C | **REL** | **LPQ**: the lowpass's resonance |
-| D | **BASE**: the highpass. Click D for HPQ. | **HP** slope, 12 or 24 dB |
-| E | **WDTH**: the lowpass sits at BASE + WDTH. Click E for LPQ. | **LP** slope, 12 or 24 dB |
-| F | **ENV**: how far the envelope moves the band, up or down (centre: none). Click F for what it moves. | **KEYT**: key tracking, 0-200 % |
+| A | **DEC** | **HP** slope, 12 or 24 dB |
+| B | **SUS** | **LP** slope, 12 or 24 dB |
+| C | **REL** | **KEYT**: key tracking, 0-200 % around C4 (64 is about 100 %) |
+| D | **BASE**: the highpass. Click D for HPQ. | **HPQ**: the highpass's resonance |
+| E | **WDTH**: the lowpass sits at BASE + WDTH. Click E for LPQ. | **LPQ**: the lowpass's resonance |
+| F | **ENV**: how far the envelope moves the band, up or down (centre: none). | **ENV** switch: what the envelope moves |
 
 **Resonance on the main page.** Click D and the knob becomes **HPQ** until it is clicked again; E
 the same for **LPQ**.
 
 ![D clicked: HPQ](images/06b-multifilter-hpq.png)
 
-**What ENV moves.** Each click of F steps its label:
+**What ENV moves** is the SETUP page's switch on F:
 
-| F reads | The envelope moves |
+| Switch | The envelope moves |
 |---|---|
-| **ENV** | Both edges: the whole band sweeps. |
-| **ENVB** | BASE alone: the highpass sweeps, the lowpass stays at BASE + WDTH. |
-| **ENVW** | The top edge alone: the lowpass sweeps, the highpass stays. |
-
-![ENVB](images/06c-multifilter-envb.png) ![ENVW](images/06d-multifilter-envw.png)
-
-The choice is kept with the Part and in a MULTI preset.
+| **BOTH** | Both edges: the whole band sweeps. |
+| **BASE** | The highpass alone, up to the lowpass at most. |
+| **WDTH** | The lowpass alone, down to the highpass at most. |
 
 ![MULTIFILTER's SETUP page](images/07-multifilter-setup.png)
 
-*Its SETUP page.*
+*Its SETUP page: the slopes, KEYT, the two resonances and the ENV switch.*
 
 - The band runs from 20 Hz to 20 kHz. A side at its end of the range is skipped and costs nothing.
+- How far a note's velocity opens the envelope is FILT VEL on [PERF](#playing-settings-perf).
 - The filter is mono: a stereo sample is summed before it.
-- Its values are saved with the Part.
+- Its values are saved with the Part, and a MULTI preset carries them.
 - **On tracks 1-4 the filter runs on the DSP** (VOICE LINK): each voice is sent there before its filter
   and gain, and the DSP filters and mixes them. That leaves the main processor free for more voices.
   With the filter fully open nothing is sent: the voices are mixed as before. Tracks 5-8 filter on
@@ -202,56 +209,117 @@ Presets live beside the samples, so they load the same in any project. The full 
 - MODE **VELOCITY**: how hard a note is played picks its layer.
 - MODE **CYCLE**: each note plays the next layer (round robins).
 - Each voice keeps its layer: a held soft note stays soft when a loud one starts.
+- A note held past its layer's end stops there, unless the layer [loops](#loops).
 - A set without slices plays as a plain MULTI set.
 
 **Where**
 - Layered sets go in `AUDIO/MULTI/MULTIWAVS/`.
-- MULTI PREFERENCES is pinned at the top of that folder and every folder under it.
+- MULTI PREFERENCES is pinned at the top of that folder and every folder under it. It opens
+  [PERF](#playing-settings-perf) at the set's layer rows.
 
 ![A MULTIWAVS folder](images/10-multiwavs-folder.png)
 
 *A MULTIWAVS folder: MULTI PREFERENCES at the top, a layered set loaded.*
 
+**Making a set**
+- [`tools/pack_multiwav.py`](tools/pack_multiwav.py) packs one wav per note and velocity into one wav
+  and one `.ot` per note, with a `MULTIWAV.TXT` of splits halfway between the recorded velocities.
+
 ---
 
-## MULTI PREFERENCES
+## Loops
 
-**Open it**
-- The first row of a MULTIWAVS folder, **YES** or **RIGHT**.
-- Or PERF's **LAYERS** item, **YES**. **NO** goes back to PERF.
-- **NO** closes it and saves to `<set>/MULTIWAV.TXT`, which loads with the set.
+A looped set sustains like the instrument and takes less memory: each layer needs only its attack and
+a second or two of tone.
 
-![MULTI PREFERENCES](images/11-multi-preferences.png)
+- Each layer's slice carries its own loop point in the `.ot`. A held note plays its layer to the end,
+  then goes round from the loop point, and stays in its own layer.
+- Leave the track's **LOOP** on **AUTO** (PLAYBACK SETUP): it follows the file's own loop setting.
+- The loop holds a steady level. AMP's **DEC** fades it as the instrument would: SUS 0 and DEC about
+  110 for a Rhodes.
+- [`tools/loop_layers.py`](tools/loop_layers.py) makes a looped set from a packed one. It cuts every
+  layer to about 2 s, puts the loop where the wave repeats best, takes the note's own decay out of
+  the loop and crossfades the wrap. A 15-note, 8-layer Rhodes went from 46 MB to 20 MB.
+- A plain (unlayered) file loops by its own LOOP setting, as on a FLEX track.
 
-**Rows**
+---
+
+## Playing settings: PERF
+
+Push **C** (PERF) on a MULTI track's PLAYBACK page: how the keyboard plays the track, and the loaded
+set's layers. One list, seven rows at a time. The arrows move the cursor and **LEVEL** turns the
+value. **NO** closes it; SRC, AMP, LFO, FX1 or FX2 close it and open their page.
+
+![PERF](images/11-multi-window.png)
+
+**The top bar.** UP from the first row puts the cursor on it; LEFT / RIGHT move along it.
+- **FILE**, YES: setups kept as files in `AUDIO/MULTI/PERF`. YES loads one, FUNC + YES saves the
+  track's AMP VEL, FILT VEL, VEL CURVE, VOICES and KEYTRACK.
+- **VOICES** 1-8: how many voices the track sounds at once. 1 is monophonic.
+- **LAYERS**, YES: the LAYERS table.
+
+**Playing**
+- **AMP VEL** 0-127: how far a note's velocity sets its level.
+- **FILT VEL** 0-127: how far it sets MULTIFILTER's ENV amount.
+- **VEL CURVE**: LIN as played, SOFT (light playing reaches loud sooner), HARD (dig in), FIXED (127).
+- **FIXED VEL** OFF or 1-127: every note and trig plays at this velocity. On a layered set it solos
+  the layer that velocity picks.
+- **KEYTRACK** 0-127: MULTIFILTER's KEYT, the same value.
+
+These are saved with the Part.
+
+**The set's layers**
 - **LAYERS**: 1-8.
-- **BOUNDS**: **SLICES** (the files' `.ot` slices) or **EQUAL** (each file cut into LAYERS equal parts).
+- **BOUNDS**: **SLICES** (the files' `.ot` slices) or **EQUAL** (each file cut into LAYERS equal parts,
+  4 at most).
 - **MODE**: VELOCITY or CYCLE.
-- **VELOCITY SPLITS**: where each layer above the first starts. Past five splits the row shows one at a
-  time (SPLIT n/N); **LEFT / RIGHT** step, a knob turns it.
+- **VELOCITY SPLITS**: where each layer above the first starts. LEFT / RIGHT pick one. Past five splits
+  the row shows one at a time (SPLIT n/N). YES opens the LAYERS table.
 - **TRIG LAYER**: the layer the panel's keys and the trigs play.
 - **INPUT**: a readout of the last note's velocity and the layer it played.
 
-![Eight layers](images/12-eight-layers.png)
+![The layer rows](images/12-layer-rows.png)
+
+*The lower rows: a note at velocity 100 played layer 3.*
+
+![Eight layers](images/12b-eight-layers.png)
 
 *Eight layers: the splits one at a time.*
 
-![PERF's LAYERS item](images/13-perf-layers.png)
+These are saved to `<set>/MULTIWAV.TXT` when the window closes, and load with the set. A set's presets
+carry them too. With no file: as many layers as slices, even splits, the top layer for trigs.
 
-*PERF's top bar: LAYERS opens MULTI PREFERENCES.*
+### The LAYERS table
 
-**Defaults**
-- No file, or a row left out: as many layers as slices, even splits, the top layer for trigs.
+YES on the top bar's LAYERS, or on VELOCITY SPLITS.
 
-**Under test**
-- A **LAYERS** table: a column per layer with **VEL** (where its velocity range starts) and **LVL**
-  (a -12 to +12 dB trim).
+![The top bar's LAYERS](images/13-bar-layers.png)
+
+A column per layer. **VEL** is the velocity the layer starts at, **LVL** its level (-12 to +12 dB),
+**SET** where it comes from. The arrows move from cell to cell and LEVEL turns the cell. The title
+shows each incoming note's velocity and lights the layer it played.
 
 ![The LAYERS table](images/14-layers-table.png)
 
-**Next**
-- A **SET** row: each layer picks its source from another set (A1-8, B1-8, C1-8: the letter is the
-  set, alphabetical; the number its layer). **BUILD** writes a new mix set.
+*AUDITION: the cursor on layer 1, a note at velocity 95 lighting layer 3.*
+
+- **AUDITION.** The table opens with the cursor on the layer numbers. There every note plays the
+  cursor's layer, whatever its velocity. LEFT / RIGHT step through the layers to compare them.
+- **SET** picks a layer from a set beside the loaded one: `B2` is set B's second layer. The sets in the
+  same folder that cover the same notes get letters by name. A layer of the loaded set plays at once,
+  so two of its layers can be swapped by ear.
+- RIGHT past the last layer adds one, up to 8.
+- **YES: BUILD** writes `<set> MIX` beside the sets and loads it: each note's file the chosen layers
+  end to end, its `.ot`, and a `MULTIWAV.TXT` with the table's splits and levels. The sets' files must
+  share one format (rate, bits, channels).
+
+![SET](images/15-layers-set.png)
+
+*Layer 2 taken from set B.*
+
+![A built mix](images/16-layers-built.png)
+
+*A five-layer mix, built and loaded.*
 
 ---
 
@@ -277,57 +345,56 @@ Presets live beside the samples, so they load the same in any project. The full 
 
 **Layers**
 - Up to 8 layers per note, in one file per note, softest first.
-- Each layer is a slice in the `.ot` file beside the `.wav`.
+- Each layer is a slice in the `.ot` file beside the `.wav`. A slice's loop point is the layer's loop.
 - Ordered by brightness and crunch, and levelled equal.
 - No silence before the attack.
 - Mixing sets on the unit needs the same notes in each set.
 
 **Settings**
-- `MULTIWAV.TXT` in the set's folder: LAYERS, BOUNDS, MODE, VELOCITY SPLITS, TRIG LAYER, LEVELS.
+- `MULTIWAV.TXT` in the set's folder: LAYERS, BOUNDS, MODE, VELOCITY SPLITS, TRIG LAYER, LEVELS, ORDER.
 
 ---
 
 ## CPU load
 
-MULTI reads and mixes its voices on the Octatrack's main processor. A load guard keeps a heavy patch
-from stalling the audio:
+MULTI reads and mixes its voices on the Octatrack's main processor, inside the same 363 µs audio frame
+as the OS's own work. A sounding voice takes about 3 % of a frame, and a note's start costs several
+times that in its one frame. About 12 voices fit in all today; eight on one track leave little room
+when a note starts. Guards keep a heavy patch from stalling the audio:
 
-- Four voices always play.
-- Past about 40 % of an audio block, a new note takes the quietest sounding voice instead of a free
-  one; past 44 % voices in their release fade, the quietest first, one at a time; past 52 % every
-  voice but a track's first fades.
-- While the DSP carries a track's filter the limits are 46, 50 and 58 %: the main processor has less
-  to do per voice.
-- **!** in ATK's cell means the guard acted in the last second.
-
-**The F cell** on the AMP page is the load. Top: the last second's worst block, in %. Below: its
-average and the voices sounding on all MULTI tracks.
-
-**Turn F** to step the reading through each part of the work, a second's average in tenths of a %:
-**PRI** the first voice, **RND** reading the other voices' samples, **INT** their interpolation,
-**FLT** the filters, **MIX** gains and mixing, **ENV** the envelopes. Turn it back for the first
-reading. (The emulator has no timing, so the screenshots read 0.)
-
-![PRI](images/05b-amp-reading.png)
+- **Note starts are paced.** A chord's keys start in successive frames when the processor is behind,
+  so their costs don't pile into one frame.
+- **A note that needs a sounding voice waits for it.** The quietest voice fades in a few milliseconds
+  and the note starts as it ends.
+- **When frames start late,** a voice in its release fades early, the quietest first. Later still, the
+  quietest held voice fades too.
+- **Past about 44 % of a frame** in MULTI's own work (50 % with the filter on the DSP), release tails
+  are shortened, the quietest first.
 
 What costs most: MULTIFILTER at 24 dB with both sides on, notes far from their file, stereo samples,
 and long releases under fast playing. Mono samples are cheapest: they are read and mixed once, not
-twice.
+twice. A note with its own file is copied straight into the mix, so a set sampled at every key is
+cheaper than one sampled every third.
 
 ---
 
 ## Known issues
 
-- **A fast external arpeggio can freeze the unit.** Eight voices, a long AMP release and an arp from
-  a keyboard at about 170 BPM have frozen it. Each note's start costs most of a block; a shorter
-  release or fewer voices avoids it. Being worked on.
+- **Eight held voices can click.** With eight notes ringing (the sustain pedal down) a new note's
+  start can run its frame over, heard as a click every few seconds under busy playing. Fewer VOICES,
+  or a shorter REL without the pedal, avoids it. Being worked on: the aim is eight voices, no clicks.
+- **Fast playing over eight ringing voices can stall the audio** until a power-cycle. The guards fade
+  voices early to prevent it; a shorter REL or fewer VOICES keeps clear of it.
+- **A note from an external keyboard can hang.** Rare; cause unknown.
+- **The first key after STOP can be silent.** The second plays.
 - **An LFO aimed at FILTER moves the stock filter's values**, not MULTIFILTER's own knobs. LFO
   destinations for MULTIFILTER are planned.
 - **The track's ARP at a high SPD plays one note** on a MULTI track.
-- **The sound stopped once** while playing, until a power-cycle. Cause unknown.
 - **One MULTI track at a time** gets the DSP filter, and only on tracks 1-4.
-- **The load reading** is drawn over a trig mode's box (CHROMATIC ...) when one is shown on the AMP
-  page.
+- **DEC is one rate for the whole keyboard.** A real Rhodes' top notes die away faster than its low
+  ones. Key tracking for DEC is next.
+- **The PERF window and the LAYERS table's SET row** are due a redesign.
+- **Not with DRUMMER** in the same build: both use the same hook.
 
 ---
 
@@ -345,6 +412,7 @@ audio track. D is MODE, F is OUT.*
 | D: MODE | **LINK**: one note a track (a MULTI track counts as eight). **ALL**: every note on every routed track. |
 | D pushed: IN | A small arrow under MODE marks it. **ON** (default): a keyboard on the MIDI track's CHAN plays its routed audio tracks, and stock's audio note-in ignores that channel. **OFF**: MIDI IN as stock. Push D again for MODE. |
 | F: OUT | Where the routed notes also go: **OFF**, **DIN**, **USB**, **BOTH**. |
+| Sustain pedal | CC 64 from MIDI IN on a routed MIDI track's CHAN holds its notes' ends until the pedal is let up. |
 
 **MIDI IN:** a note from outside on a routed MIDI track's CHAN (or on the auto channel in MIDI mode,
 for the active MIDI track) plays its audio tracks too, over the whole note range. Stock still passes
@@ -368,7 +436,7 @@ with a trig or a lock.
 4. Run `make modules` to check they don't clash with your other modules, then
    `make bus REMIX=<yours>`.
 
-MULTI can't share a build with POLY MACHINE, OCTA303 or SYNTH MACHINE; MIDI ROUTING not with MIDI
+MULTI can't share a build with POLY MACHINE, OCTA303, SYNTH MACHINE or DRUMMER; MIDI ROUTING not with MIDI
 LOOPBACK, MIDI FOLLOW, 303 FOLLOW or CHORD SPREAD.
 
 | Path | What |
@@ -382,6 +450,7 @@ LOOPBACK, MIDI FOLLOW, 303 FOLLOW or CHORD SPREAD.
 | `voicelink/manifest.py` | Its declaration: payload B, the DSP memory it claims. |
 | `midi-routing/rt.c`, `rt.s` | The router, the NOTE SETUP map and keys; `rt.c` compiled into `rt.s`. |
 | `midi-routing/manifest.py`, `brain.lock` | Its declaration and its BRAIN settings (per project). |
+| `tools/pack_multiwav.py`, `loop_layers.py` | Run on a computer (Python 3, numpy): pack velocity layers into a MULTIWAV set; add loop points to one. |
 | `images/` | The screenshots on this page, from octabam's Octatrack emulator. |
 
 Edit the `.c`, then regenerate its `.s` (`m68k-elf-gcc`; the flags are in each `_generate.py`).
@@ -408,12 +477,22 @@ Edit the `.c`, then regenerate its `.s` (`m68k-elf-gcc`; the flags are in each `
   mono samples read once; MULTIFILTER's coefficients worked out only when a value changes; no click
   when a note starts with the filter filtering.
 - **VOICE LINK** — tracks 1-4's voices filtered and mixed on the DSP.
-- **The load reading** — stays on one reading and F steps it.
 - **The whole keyboard** — whole octaves past 12 semitones from a file; the note map rebuilt as files
   load after power-up.
-- **ENV, ENVB, ENVW** — a click of F picks which edge the filter envelope moves.
+- **What ENV moves** — both edges, the highpass alone or the lowpass alone.
 - **MULTIWAV** — velocity layers in one file per note, up to 8; VELOCITY or CYCLE.
 - **MULTI PREFERENCES** — the layer settings, pinned in MULTIWAVS folders and on PERF; the INPUT readout.
+- **Pacing** — note starts spread over frames; a voice fades before a note takes it; the guard reads
+  how late a frame starts.
+- **PERF** — AMP VEL, FILT VEL, VEL CURVE, FIXED VEL, VOICES and KEYTRACK in one window with the set's
+  layer rows; setups as files.
+- **MULTIFILTER SETUP** — the slopes, KEYT, both resonances and the ENV switch (BOTH / BASE / WDTH).
+- **The LAYERS table** — VEL, LVL and SET per layer, AUDITION, and BUILD for a mix of sets.
+- **Sustain pedal** — CC 64 through MIDI ROUTING.
+- **Cheaper note starts** — a key's velocity layer and pitch worked out when it is pressed, not in the
+  audio frame that starts it.
+- **Loops** — a loop point per layer; `loop_layers.py`.
+- **DEC** — a steady rate in dB, up to 40 s, for instruments that die away.
 
 ---
 

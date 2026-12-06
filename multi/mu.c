@@ -87,7 +87,8 @@ void mu_prep(unsigned t, int force) {
     while (lo > 0 && mu_same(lo - 1, s)) lo--;
     while (hi < 127 && mu_same(hi + 1, s)) hi++;
     signed char root[128];
-    for (unsigned q = lo; q <= hi; q++) root[q] = (signed char)mu_name(q, &nm, &pre);
+    /* Y4: a file that did not load (FSTATE + 8 not 0) is no nearest file: its notes play the nearest that did */
+    for (unsigned q = lo; q <= hi; q++) root[q] = U32(0x46c922c4u + 44u * q + 8u) ? (signed char)-100 : (signed char)mu_name(q, &nm, &pre);
     for (int n = 0; n < 128; n++) {
         int bd = 1000, slot = (int)s, rt = r;
         for (unsigned q = lo; q <= hi; q++) {
@@ -222,6 +223,7 @@ void mu_env_release(unsigned t, unsigned v) {
     if (mu_env_st[x] != E_OFF) mu_env_st[x] = E_REL;
 }
 
+extern unsigned mf_dec_step(unsigned x, unsigned l, unsigned sus, unsigned v);
 /* one chunk of voice v of track t: its gain (Q16), 0 and E_OFF when it has ended */
 unsigned mu_env_step(unsigned t, unsigned v) {
     unsigned x = t * 8u + v, l = mu_env_lvl[x];
@@ -234,7 +236,7 @@ unsigned mu_env_step(unsigned t, unsigned v) {
         break;
     }
     case E_DEC: {
-        unsigned s = mu_step(LANE(t, 12) & 127u);
+        unsigned s = mf_dec_step(x, l, sus, LANE(t, 12) & 127u);   /* ZQ: a share of the level, mf.c */
         if (l <= sus + s) {
             l = sus;
             mu_env_st[x] = mu_env_note[x] == 0xffu ? E_REL : E_SUS;
@@ -245,7 +247,9 @@ unsigned mu_env_step(unsigned t, unsigned v) {
         l = sus;
         break;
     case E_REL: {
-        unsigned s = mu_env_fast[x] ? 65536u / 5u : mu_step(LANE(t, 14) & 127u);
+        /* fast 1: about 40 chunks from full (236: 5 clicked); 2 (W5): the voice a waiting note takes, 12 */
+        /* X9: 3, a tail the soft guard shortens (mflt_begin): 138 chunks from full (50 ms); 15 ms ticked */
+        unsigned s = mu_env_fast[x] == 2u ? 65536u / 12u : mu_env_fast[x] == 3u ? 475u : mu_env_fast[x] ? 1638u : mu_step(LANE(t, 14) & 127u);
         if (l <= s) { l = 0; mu_env_st[x] = E_OFF; } else l -= s;
         break;
     }

@@ -69,6 +69,8 @@ MODULE = Module(
                "plays its audio tracks (220)", pad_to=8),
         Detour(0x4000db98, H("4fefffd448d77cfc"), "midirouting", "rt_in_off",
                "MIDI IN note-off: the routed note stops (220)", pad_to=8),
+        Detour(0x4000e79c, H("4e56ffd448d73cfc"), "midirouting", "rt_in_cc",
+               "MIDI IN CC: CC 64 (SUSTAIN) holds a routed channel's note-offs until it is let up (ZE)", pad_to=8),
         Detour(0x4000b9a2, H("20309c0044c0662a"), "midirouting", "rt_seqtrig",
                "a linked pair: a sound-generator audio track's own trigs carry locks only", pad_to=8),
     ),

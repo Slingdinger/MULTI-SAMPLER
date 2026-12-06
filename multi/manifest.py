@@ -27,12 +27,15 @@ MODULE = Module(
     doc="MULTI machine: eight untimestretched FLEX voices on one track, a note-named sample set played as a multisample (nearest note, PTCH +-12).",
     conflicts=(("POLY MACHINE", "the same machine type 5 and every POLY hook"),
                ("OCTA303", "the sixth machine-list row"),
-               ("SYNTH MACHINE", "the MIDI chromatic note-on / note-off sites")),
+               ("SYNTH MACHINE", "the MIDI chromatic note-on / note-off sites"),
+               ("DRUMMER", "the packer's page-record hook (0x4000D3AE): MULTIWAV's SLIC")),
     linked=(Linked("multi", "modules/multi/multi.s", dram=True),
             Linked("mf", "modules/multi/mf.s", cpu="5475", dram=True),
             Linked("mflt", "modules/multi/mflt.s", cpu="5475", dram=True,
                    defsyms=(("RMT_TRACE", 0),))),            # REMOTE's frame trace, 0 without it
     detours=(
+        Detour(0x4000D3AE, H("a93c00000020"), "multi", "mw_frame_stub",
+               "MULTIWAV: the frame's page records, before any voice starts: a layered track's SLIC on"),
         Detour(0x400041C4, H("4eba379a4fef0018"), "multi", "mu_call",
                "render and mix four states only for raw MULTI tracks", pad_to=8),
         Detour(0x40004862, H("720713c1fc04401c"), "multi", "vx_s0",
@@ -41,6 +44,18 @@ MODULE = Module(
                "VOICE LINK TEST: a read and a write of a voice block before step 4", pad_to=8),
         Detour(0x40004B44, H("420013c0fc0a400c"), "multi", "vx_end",
                "VOICE LINK TEST: the transfer chain's last step, timed at its start", pad_to=8),
+        Detour(0x400028C0, H("226f004022290082"), "multi", "mu_fxset_check",
+               "the Part check's clamp of FX1's SETUP bytes: a MULTI track's FILTER keeps its own (HPQ, LPQ, the ENV switch)", pad_to=8),
+        Detour(0x4000B540, H("41f946c80354"), "multi", "mu_pace_in",
+               "the frame consumer's first look at a track's mailbox: a waiting key is armed when the frame is on time"),
+        Detour(0x4000342E, H("206f004871e80002"), "multi", "dl_top",
+               "the stock DELAY's per-track loop: a track whose DELAY is silent is left out", pad_to=8),
+        Detour(0x4000377A, H("4aaf0070670a"), "multi", "dl_end",
+               "the stock DELAY's per-track loop, after the mix: is the ring written with silence?"),
+        Detour(0x40004B12, H("4ebae68c46fc2700"), "multi", "dl_site",
+               "the stock DELAY's call in step 5: the last step when the routine is back before step 5's transfer", pad_to=8),
+        Detour(0x40004B36, H("203946104d3a7202"), "multi", "dl_s6",
+               "state 6's entry: step 5's transfer completed this frame", pad_to=8),
         Detour(0x40006820, H("2f0a2f02222f000c"), "multi", "mu_stop_voice",
                "stop the selected POLY extension without clearing the primary", pad_to=8),
         Detour(0x40007978, H("223c000000a8"), "multi", "voice_pointer",
@@ -211,7 +226,10 @@ MODULE = Module(
     # MULTI FOLDERS (234): knob E pushed (key 0x3c) on the main view's two key tables, press and release.
     symbol_refs=tuple(SymbolRef(a, 0x4004ECFC, "mf", "mf_epush",
                                 "main view key 0x3c (E pushed): a MULTI track's PLAYBACK page opens AUDIO/MULTI's folders (234)")
-                      for a in (0x400BFFD4, 0x400BFFD8, 0x400C05B8, 0x400C05BC)),
+                      for a in (0x400BFFD4, 0x400BFFD8, 0x400C05B8, 0x400C05BC))
+                + tuple(SymbolRef(a, 0x4004ECFC, "mf", "mf_epush",
+                                  "main view key 0x3a (C pushed): a MULTI track's PLAYBACK page opens PREF (X1)")
+                        for a in (0x400BFFA0, 0x400BFFA4, 0x400C0584, 0x400C0588)),
     pokes=(
         Poke(0x4000244E, H("7204"), H("7205"),
              "project loader accepts stored machine type 5"),

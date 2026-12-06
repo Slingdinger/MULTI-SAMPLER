@@ -176,8 +176,11 @@ static void mflt_fill(u32 t) {
      * off) and whose knob is blank on a MULTI track, as ATK is in TSNS beside it: 2 BASE alone, 3 WDTH
      * alone, anything else (stock's OFF and AUTO) both, as before V2. Saved with the Part and in a
      * MULTI preset (its SRC2 block). */
-    u32 em = U8(PART() + 0x8ed80u + 0x1dau + 30u * t + 6u + 4u);
-    em = em == 2u ? 1u : em == 3u ? 2u : 0u;
+    /* W6: the choice is FX1 SETUP's ENV switch now (W9: slot F, lane 55; VEL's old byte; mf.c draws it as a switch in
+     * thirds): 0 BOTH, 1 BASE, 2 WDTH. A Part that still holds V2's choice in the TSTR byte keeps it
+     * until mf.c carries it over, the first time the track's page is drawn. */
+    u32 em = U8(PART() + 0x8ed80u + 0x1dau + 30u * t + 6u + 4u), sw = LANE(t, 55) & 127u;
+    em = sw == 1u ? 1u : sw == 2u ? 2u : em == 2u ? 1u : em == 3u ? 2u : 0u;
     u32 s3 = 0x10000u | em << 20 | (u32)LANE(t, 55) << 8 | on;
     u32 *g = fill_sig[t];
     if (mu_fillc && g[0] == s0 && g[1] == s1 && g[2] == s2 && g[3] == s3) { mflt_on[t] = p->any; return; }
@@ -187,14 +190,14 @@ static void mflt_fill(u32 t) {
     p->on = on;
     p->dec = LANE(t, 18) & 127u; p->sus = LANE(t, 19) & 127u; p->rel = LANE(t, 20) & 127u;
     p->base = LANE(t, 21) & 127u; p->width = LANE(t, 22) & 127u; p->depth = LANE(t, 23) & 127u;
-    /* 255: FX1's SETUP bytes (lane 50..55: VEL, HPQ, LPQ, HP slope, LP slope, KEYT) and ATK in the
+    /* 255: FX1's SETUP bytes (W9, lane 50..55: HP slope, LP slope, KEYT, HPQ, LPQ, the ENV switch) and ATK in the
      * track's FLEX TSNS byte (lane 0x25), stored ATK + 64 (mf.c) */
     p->atk = (LANE(t, 0x25) + 64u) & 127u;
-    p->vel = LANE(t, 50) & 127u; p->qhp = LANE(t, 51) & 127u; p->qlp = LANE(t, 52) & 127u;
-    p->shp = LANE(t, 53) == 1u; p->slp = LANE(t, 54) == 1u; p->keyt = LANE(t, 55) & 127u;
+    p->vel = LANE(t, 55) & 127u; p->qhp = LANE(t, 53) & 127u; p->qlp = LANE(t, 54) & 127u;
+    p->shp = LANE(t, 50) == 1u; p->slp = LANE(t, 51) == 1u; p->keyt = LANE(t, 52) & 127u;
     p->s_atk = env_step(p->atk); p->s_dec = env_step(p->dec); p->s_rel = env_step(p->rel);
     p->susv = p->sus * 65536u / 127u;
-    int dep = (int)p->depth - 64 + (int)((p->vel * 127u) / 254u) * (p->depth >= 64 ? 1 : -1);
+    int dep = (int)p->depth - 64;                 /* W6: VEL (SETUP A, a fixed extra depth) is gone: A is the ENV switch */
     p->dep = dep > 64 ? 64 : dep < -64 ? -64 : dep;
     p->ph0 = (int)p->base * 640 / 127;
     p->pl0 = ((int)p->base + (int)p->width) * 640 / 127;
@@ -748,25 +751,98 @@ static u32 tp_t[8] DATA, tp_p[16] DATA;
 static u8 tp_live DATA;
 u32 mu_tg_n DATA;
 u32 mu_tg_t[2] DATA;
+/* Z8: where a note's frame goes before stock's voice initializer: the pacer arming the key (multi.s
+ * mu_pace_in, around .queue_pop / .arm_key: mu_ak_t) and step 0 (vx_t0), from the interrupt's entry, the
+ * last 32 notes beside mu_tg (timer 3 counts; a stamp from another frame reads over 47,891). */
+u32 mu_ak_t[4] DATA;
+u32 mu_tg_rt[32] DATA, mu_tg_ws[32] DATA;   /* ZB: the arm's parts: MIDI ROUTING's locks, mw_strt to the arm's end */
+int mu_tg_arm[32] DATA, mu_tg_s0[32] DATA;
+u32 mu_cw_f DATA, mu_cw_t DATA, mu_cw_n DATA;      /* Z10: the config walk's first entry in a frame (multi.s), its count */
+int mu_tg_cw[32] DATA;
+u32 mu_tg_cwn[32] DATA;
+u32 mu_tg_aown[32] DATA;
+extern u32 vx_t0;
 u8 mu_tg_new DATA;
 static u8 tg_pend DATA;
 
 /* MULTI's render of track t starts (mu_call, before the primary's render). DTCN0 runs at 11.2896 MHz
  * (256 fs): a render chunk (16 samples) is 4096 counts. The chunk's first MULTI track opens the chunk:
  * the load of the one before for mflt_cap, the second's peak and phase sums for the AMP page. */
+extern u32 mf_voices(u32 t), mf_fvelf(u32 t, u32 x);
+/* X4: PERF's VOICES: past a track's count, the quietest sounding voice past its attack fades (~2 ms), never
+ * the primary (the newest note); once a chunk, each track */
+static void voices_cap(void) {
+    for (u32 t = 0; t < 8u; t++) {
+        u32 nv = mf_voices(t), n = 0, b = t * 8u;
+        if (nv >= 8u) continue;
+        for (u32 v = 0; v < 8u; v++) if (mu_env_st[b + v] != E_OFF && mu_env_fast[b + v] != 1u && mu_env_fast[b + v] != 3u) n++;
+        while (n > nv) {
+            u32 best = 64u, bl = 0xffffffffu;
+            for (u32 v = 1; v < 8u; v++) {
+                u32 x = b + v, l = (mu_env_st[x] == E_ATK ? 0x10000u : mu_env_lvl[x]) + (mu_env_st[x] == E_REL ? 0u : 0x20000u);
+                if (mu_env_st[x] != E_OFF && mu_env_fast[x] != 1u && l < bl) { bl = l; best = x; }
+            }
+            if (best == 64u) break;
+            mu_env_st[best] = E_REL; mu_env_fast[best] = 1; n--;
+        }
+    }
+}
+/* Z4: room for a note. A note's frame carries stock's trigger work (on Zach's unit MULTI started at 74 % of
+ * that frame against 29 % in others) and MULTI's chunk with the new voice: with RHODES8's eight voices ringing
+ * under a 1/32 arp at 190 BPM the frame ended at 116 % and the DSP's frame exchange stopped. The pacer
+ * (multi.s mu_pace_in) asks here before it arms a key: with MULTI's last chunk over mu_room_lim (in 4096ths
+ * of a chunk: 1024 = 25 %) the track's quietest releasing voice (else its quietest past its attack) fades
+ * as W5's steal does (fast 2, 12 chunks) and the key waits; PACE_MAX frames on it goes regardless. */
+u32 mu_room_lim DATA = 1024u, mu_roomw DATA, mu_roomf DATA;
+u32 mflt_room(u32 t) {
+    if (t > 7u || !mu_room_lim || mflt_ellast <= mu_room_lim) return 1;
+    mu_roomw++;
+    u32 b = t * 8u, best = 64u, bl = 0xffffffffu;
+    for (u32 x = b; x < b + 8u; x++)
+        if (mu_env_st[x] != E_OFF && mu_env_fast[x]) return 0;     /* one fading already: wait for it */
+    for (u32 x = b; x < b + 8u; x++) {
+        if (mu_env_st[x] == E_OFF || mu_env_st[x] == E_ATK) continue;
+        u32 l = mu_env_lvl[x] + (mu_env_st[x] == E_REL ? 0u : 0x20000u);   /* a releasing one first */
+        if (l < bl) { bl = l; best = x; }
+    }
+    if (best < 64u) { mu_env_st[best] = E_REL; mu_env_fast[best] = 2; mu_roomf++; }
+    return 0;
+}
+extern u32 mu_debt;
+u32 mu_fel[2] DATA = { 7920u, 11220u }, mu_fe_soft DATA, mu_fe_hard DATA;   /* X6: the late-frame guard */
 u32 mu_twice DATA;                             /* U7: calls of mu_call beyond a frame's first, counted (a note's frame) */
+extern u8 mw_on[8];
 void mflt_begin(u32 t) {
+    /* Y0: MULTIWAV, a layered track's SLIC held on in the live config (mf.c mw_config) */
+    if (t < 8u && mw_on[t]) *(volatile u8 *)(0x80000831u + 72u * t) = 1;   /* the page record: mw_frame */
     if (t <= tg_last) {
         mflt_chunk++;
         if (vl_live) vl_live--;
         /* U7: over the soft limit in the chunk before, or the frame running late: one releasing voice
          * fades, the quietest of all MULTI tracks; the next chunk takes the next if it is still over.
          * Release tails are shortened from their quiet end, and no note is singled out. */
-        if (mflt_elnow > MU_TSOFT || mu_late > mu_latelim[0]) {
+        /* X2 (Zach's unit, 30 Nov: froze with CHORDS over the SL MkIII, MULTI's own work at 44 % of a
+         * chunk, under every limit above): the late-frame guard. X6: on how late this frame was entered
+         * (mu_debt, multi.s, timer 3 counts, 132 a us), not where MULTI's work ended: an end past 95 % is
+         * common in plain playing (a note's frame runs MULTI twice), and X2's guard on it faded a voice
+         * hundreds of times a session ("only playing a few notes at a time"). Entries up to 71 us late
+         * play on; the freeze came at about 109 us. Past mu_fel[0] (60 us) a releasing voice fades, as the
+         * soft limit's; past mu_fel[1] (85 us) the quietest sounding voice past its attack too. */
+        voices_cap();
+        u32 fe = mu_debt;
+        if (fe > mu_fel[1]) {
+            u32 best = 64u, bl = 0xffffffffu;
+            for (u32 x = 0; x < 64u; x++)
+                if (mu_env_st[x] != E_OFF && mu_env_st[x] != E_ATK && mu_env_fast[x] != 1u && mu_env_lvl[x] < bl) { bl = mu_env_lvl[x]; best = x; }
+            if (best < 64u) { mu_env_st[best] = E_REL; mu_env_fast[best] = 1; mu_fe_hard++; mflt_gseen[best >> 3] = mflt_chunk; }
+        }
+        if (fe > mu_fel[0]) mu_fe_soft++;
+        if (mflt_elnow > MU_TSOFT || mu_late > mu_latelim[0] || fe > mu_fel[0]) {
             u32 best = 64u, bl = 0xffffffffu;
             for (u32 x = 0; x < 64u; x++)
                 if (mu_env_st[x] == E_REL && !mu_env_fast[x] && mu_env_lvl[x] < bl) { bl = mu_env_lvl[x]; best = x; }
-            if (best < 64u) { mu_env_fast[best] = 1; h_gs++; mflt_gseen[best >> 3] = mflt_chunk; }
+            /* X9: fades over 50 ms (fast 3, mu.c), not 15: the shortened tail no longer ticks */
+            if (best < 64u) { mu_env_fast[best] = 3; h_gs++; mflt_gseen[best >> 3] = mflt_chunk; }
         }
         if (mu_bench) mb_step();
         if (++mt_win >= 2756u) {                         /* a second's phase sums */
@@ -826,6 +902,10 @@ void mflt_begin(u32 t) {
                 struct mu_tgrec *g = &mu_tg[mu_tg_n & 31u];
                 mu_tg_new = 0;
                 g->pre = (int)(mu_tg_t[0] - st); g->own = mu_tg_t[1] - mu_tg_t[0];
+                mu_tg_arm[mu_tg_n & 31u] = (int)(mu_ak_t[0] - st); mu_tg_aown[mu_tg_n & 31u] = mu_ak_t[1] - mu_ak_t[0];
+                mu_tg_s0[mu_tg_n & 31u] = (int)(vx_t0 - st);
+                mu_tg_cw[mu_tg_n & 31u] = (int)(mu_cw_t - st); mu_tg_cwn[mu_tg_n & 31u] = mu_cw_n;
+                mu_tg_rt[mu_tg_n & 31u] = mu_ak_t[3] - mu_ak_t[2]; mu_tg_ws[mu_tg_n & 31u] = mu_ak_t[1] - mu_ak_t[3];
                 g->tomulti = h_fb; g->before = mflt_elnow; g->work = 0; g->end = 0;
                 mu_tg_n++; tg_pend = 1;
                 if (mt_on) {
@@ -921,6 +1001,7 @@ void mflt_run(u32 t, u32 v, int *buf, u32 n, u32 inc) {
 
     /* the band in 1/64 octave over 20 Hz: BASE 0..640, the LP BASE + WIDTH */
     int sh = (int)(((int)(e >> 4) * p->dep * 10) >> 12);                  /* e Q16: 640 * e * dep / 64 */
+    { u32 fv = mf_fvelf(t, x); if (fv < 65536u) sh = sh * (int)(fv >> 4) >> 12; }   /* X4: FILT VEL */
     if (kt_key[x] != (u8)(p->keyt + 1u)) {                              /* 64 / 12 a semitone, 0..200 % */
         kt_key[x] = (u8)(p->keyt + 1u);
         kt_val[x] = ((int)fe_note[x] - 60) * (int)p->keyt * 128 / (12 * 127);

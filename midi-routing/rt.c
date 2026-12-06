@@ -105,6 +105,8 @@ static int rt_stepon(unsigned trk, unsigned s) {
     return 0;
 }
 
+/* ZF: ZC's one-read mask walk is out: the unit clicked at chunk edges with it (chords over held notes),
+ * and not without it (recorded, ZB 0 / ZC 36 in 20 s); the reason is open. */
 void rt_locks(unsigned t) {
     if (t > 7) return;
     unsigned p = U8(0x80000004u) & 15u, trk = TRK(p, t);
@@ -248,10 +250,34 @@ int rt_route(unsigned ret, unsigned t, unsigned len, const unsigned char *m) {
  * at the entry of stock's note-on (0x4000e018) and note-off (0x4000db98) with the message; stock then
  * goes on as before (the thru to MIDI OUT, live recording). Runs in the MIDI task, as stock's own
  * chromatic note-in does. MIDI SETUP's CHAN: Part +0x8f262 + 36 t, 0 off, else channel + 1. */
+/* SUSTAIN (OctaZach ZE): CC 64 from MIDI IN, per channel. Held down, a routed note's note-off from that
+ * channel waits (rt_sush, a bit a note); let up, the waiting ones end. A key played again while it waits
+ * plays as a new note and is no longer waiting (its own note-off will end it). The sequencer's own notes
+ * (rt_route) don't wait. */
+unsigned char rt_sus[16];
+unsigned rt_sush[16][4];
+void rt_cc_in(const unsigned char *m) {
+    unsigned ch = m[0] & 15u;
+    if ((m[0] & 0xf0u) != 0xb0u || m[1] != 64u) return;
+    if (m[2] >= 64u) { rt_sus[ch] = 1; return; }
+    if (!rt_sus[ch]) return;
+    rt_sus[ch] = 0;
+    for (unsigned w = 0; w < 4; w++) {
+        unsigned b = rt_sush[ch][w];
+        rt_sush[ch][w] = 0;
+        for (unsigned i = 0; b; i++, b >>= 1) if (b & 1u) rt_off_note(ch, w * 32u + i);
+    }
+}
+
 void rt_midi_in(const unsigned char *m) {
     unsigned st = m[0] & 0xf0u, ch = m[0] & 15u, p = m[1] & 127u;
     if (st != 0x90u && st != 0x80u) return;
-    if (st == 0x80u || !m[2]) { rt_off_note(ch, p); return; }
+    if (st == 0x80u || !m[2]) {
+        if (rt_sus[ch]) { if (rt_on[ch * 128u + p]) rt_sush[ch][p >> 5] |= 1u << (p & 31u); return; }   /* ZE */
+        rt_off_note(ch, p);
+        return;
+    }
+    rt_sush[ch][p >> 5] &= ~(1u << (p & 31u));                         /* ZE: played again: no longer waiting */
     unsigned part = PART(), act = 8;
     if (U32(0x80000012u) && U8(0x80000047u) == ch) act = U8(0x80000000u) & 7u;
     for (unsigned t = 0; t < 8; t++) {
