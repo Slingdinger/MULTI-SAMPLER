@@ -238,8 +238,8 @@ a second or two of tone.
 - The loop holds a steady level. AMP's **DEC** fades it as the instrument would: SUS 0 and DEC about
   110 for a Rhodes.
 - [`tools/loop_layers.py`](tools/loop_layers.py) makes a looped set from a packed one. It cuts every
-  layer to about 2 s, puts the loop where the wave repeats best, takes the note's own decay out of
-  the loop and crossfades the wrap. A 15-note, 8-layer Rhodes went from 46 MB to 20 MB.
+  layer to about 2 s, puts the loop where the wave repeats best, takes each frequency band's own decay
+  out of the loop (so the tone doesn't pulse at the loop's rate) and crossfades the wrap. A 15-note, 8-layer Rhodes went from 46 MB to 20 MB.
 - A plain (unlayered) file loops by its own LOOP setting, as on a FLEX track.
 
 ---

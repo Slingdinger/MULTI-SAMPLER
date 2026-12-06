@@ -7,8 +7,9 @@ rings on from the loop and the files are shorter.
 In:  a packed set (<NAME> <note>.wav + .ot, its layers the .ot's slices; pack_multiwav.py / pack_eti.py).
 Out: the same files, each layer [0, end) with a loop [start, end):
   - the loop is a whole number of the note's periods, its length and place picked where the wave repeats best;
-  - inside the loop the note's own decay is taken out (the level stays the loop start's), so the wrap has no step;
-  - the loop's last XFADE is crossfaded into what came before its start, so the wrap has no click;
+  - inside the loop every third-octave band's own decay is taken out (each keeps the loop start's level), so the
+    wrap has no step and the tone does not get duller along the loop and brighter again at the wrap (a pulse);
+  - the loop's last quarter second (half the loop at most) is crossfaded into what came before its start;
   - a note that has died away before SECONDS (the top octaves) loops earlier, while it still has a tone.
   The .ot carries each slice's loop point and the file's LOOP attribute ON (a track's LOOP AUTO then loops it).
 --preview NOTE writes <out dir>/preview <NOTE> L<n>.wav instead: the layer as it was, a second of silence, then
@@ -54,7 +55,32 @@ def envelope(y, win):
     return np.sqrt((c[hi] - c[lo]) / np.maximum(hi - lo, 1))
 
 
-def loop_layer(y, f0, seconds, loop_s, xfade_s=0.08):
+def flatten_bands(y, s, e, f0):
+    """the loop y[s:e] with each third-octave band's own decay taken out: a struck note's upper partials die away
+    faster than its fundamental, so a loop levelled as a whole still gets duller along its length and brighter
+    again at every wrap (a pulse at the loop's rate). Each band's level at the loop's end is brought to its
+    level at the start by a gain rising along the loop, at most 18 dB up or 6 dB down."""
+    n = e - s; c0 = min(s, int(0.2 * RATE)); c1 = min(len(y) - e, int(0.2 * RATE))
+    x = y[s - c0:e + c1]; N = len(x)
+    X = np.fft.rfft(x); f = np.fft.rfftfreq(N, 1 / RATE)
+    lf = np.log2(np.maximum(f, 1.0))
+    lo = np.log2(max(f0 * 0.75, 30.0)); nb = max(int((np.log2(RATE / 2) - lo) * 3), 1)
+    pos = np.clip((lf - lo) * 3, 0, nb - 1)                      # a band index, fractional
+    win = int(min(max(0.06 * RATE, 6 * RATE / f0), n // 3))
+    t = np.arange(n) / RATE
+    acc = np.zeros(n)
+    for b in range(nb):
+        wgt = np.clip(1 - np.abs(pos - b), 0, 1)                 # triangles in log frequency: they sum to 1
+        if not wgt.any(): continue
+        xb = np.fft.irfft(X * wgt, N)[c0:c0 + n]
+        ra = np.sqrt((xb[:win] ** 2).mean()) + 1e-12; rb = np.sqrt((xb[-win:] ** 2).mean()) + 1e-12
+        g = np.log(ra / rb) / ((n - win) / RATE)
+        g = float(np.clip(g, np.log(10 ** (-6 / 20)) / t[-1], np.log(10 ** (18 / 20)) / t[-1]))
+        acc += xb * np.exp(g * t)
+    return acc
+
+
+def loop_layer(y, f0, seconds, loop_s, xfade_s=0.08, xfade_long=0.25):
     """y: one layer (float). -> (out, loop start, decay rate in nepers / s, match 0..1)"""
     per = RATE / f0
     env = envelope(y, max(int(4 * per), 256))
@@ -88,10 +114,17 @@ def loop_layer(y, f0, seconds, loop_s, xfade_s=0.08):
         raise SystemExit("a layer too short for its loop")
     c, s, e = best
     out = y[:e].astype(np.float64).copy()
-    out[s:e] *= np.exp(k * (np.arange(e - s)) / RATE)          # the level held from the loop's start
+    out[s:e] = flatten_bands(y.astype(np.float64), s, e, f0)     # every band's level held from the loop's start
+    xf = min(int(xfade_long * RATE), (e - s) // 2, s)
     pre = y[s - xf:s].astype(np.float64)                         # what the wrap must run into
     wgt = np.linspace(0, 1, xf, endpoint=False)
     out[e - xf:e] = out[e - xf:e] * (1 - wgt) + pre * wgt
+    # what level ripple is left along the loop (beating partials, the crossfade): the loop's own envelope, as it
+    # goes round, levelled within 3 dB either way
+    lp = out[s:e]; w = int(max(4 * per, 0.05 * RATE)) | 1
+    env = envelope(np.tile(lp, 3), w)[len(lp):2 * len(lp)]
+    env = np.convolve(np.tile(env, 3), np.ones(w) / w, "same")[len(lp):2 * len(lp)]
+    out[s:e] = lp * np.clip(env.mean() / (env + 1e-12), 10 ** (-3 / 20), 10 ** (3 / 20))
     return out.astype(np.float32), s, k, c
 
 
