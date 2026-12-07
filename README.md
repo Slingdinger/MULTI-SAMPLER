@@ -288,6 +288,14 @@ These are saved with the Part.
 DEC's rate. At 127 a note an octave above middle C fades twice as fast, an octave below half as fast.
 About 95 follows a Rhodes. Saved with the Part.
 
+**KEY LEVEL** OFF or 0.5-12 dB an octave: the keys above C3 play quieter, by this much an octave
+above it. At 1.5 a note an octave up plays 1.5 dB down, two octaves up 3 dB. C3, the notes below it
+and the trigs are unchanged. LEVEL steps it a half dB. Saved with the set.
+
+![KEY LEVEL](images/12c-key-level.png)
+
+*KEY LEVEL at 1.5 dB an octave.*
+
 ![The layer rows](images/12-layer-rows.png)
 
 *The lower rows: a note at velocity 100 played layer 3.*
@@ -305,31 +313,45 @@ YES on the top bar's LAYERS, or on VELOCITY SPLITS.
 
 ![The top bar's LAYERS](images/13-bar-layers.png)
 
-A column per layer. **VEL** is the velocity the layer starts at, **LVL** its level (-12 to +12 dB),
-**SET** where it comes from. The arrows move from cell to cell and LEVEL turns the cell. The title
-shows each incoming note's velocity and lights the layer it played.
+Eight columns, one per layer. **VEL** is the velocity the layer starts at, **LVL** its level (-12 to
++12 dB), **SET** where it comes from. A layer the set does not use is an X with empty cells. The arrows
+move from cell to cell and LEVEL turns the cell. The title shows each incoming note's velocity and
+lights the layer it played.
 
 ![The LAYERS table](images/14-layers-table.png)
 
-*AUDITION: the cursor on layer 1, a note at velocity 95 lighting layer 3.*
+*AUDITION: the cursor on layer 1, a note at velocity 120 lighting layer 4.*
 
 - **AUDITION.** The table opens with the cursor on the layer numbers. There every note plays the
   cursor's layer, whatever its velocity. LEFT / RIGHT step through the layers to compare them.
 - **SET** picks a layer from a set beside the loaded one: `B2` is set B's second layer. The sets in the
   same folder that cover the same notes get letters by name. A layer of the loaded set plays at once,
   so two of its layers can be swapped by ear.
+- **Mute a layer:** on the layer numbers, LEVEL turned left mutes the cursor's layer (an X) and
+  right brings it back. Its VEL, LVL and SET are kept. A muted layer's notes play the nearest layer
+  that is not muted, the softer one first. MODE CYCLE skips it. The last layer playing can't be muted.
 - RIGHT past the last layer adds one, up to 8.
 - **YES: BUILD** writes `<set> MIX` beside the sets and loads it: each note's file the chosen layers
-  end to end, its `.ot`, and a `MULTIWAV.TXT` with the table's splits and levels. The sets' files must
-  share one format (rate, bits, channels).
+  end to end, its `.ot` with each layer's loop point, and a `MULTIWAV.TXT` with the table's splits and
+  levels. The footer offers it only when a layer comes from another set or the order has changed. A
+  build shows its progress, BUILDING n/N a note. The sets' files must share one format (rate, bits,
+  channels).
+
+![A muted layer](images/14b-layer-muted.png)
+
+*Layer 3 muted: its notes play layer 2.*
 
 ![SET](images/15-layers-set.png)
 
 *Layer 2 taken from set B.*
 
+![Building](images/15b-building.png)
+
+*BUILD, the fourth note of eight.*
+
 ![A built mix](images/16-layers-built.png)
 
-*A five-layer mix, built and loaded.*
+*A four-layer mix, built and loaded.*
 
 ---
 
@@ -361,7 +383,8 @@ shows each incoming note's velocity and lights the layer it played.
 - Mixing sets on the unit needs the same notes in each set.
 
 **Settings**
-- `MULTIWAV.TXT` in the set's folder: LAYERS, BOUNDS, MODE, VELOCITY SPLITS, TRIG LAYER, LEVELS, ORDER.
+- `MULTIWAV.TXT` in the set's folder: LAYERS, BOUNDS, MODE, VELOCITY SPLITS, TRIG LAYER, LEVELS, ORDER,
+  MUTED, KEY LEVEL.
 
 ---
 
@@ -405,8 +428,9 @@ cheaper than one sampled every third.
   destinations for MULTIFILTER are planned.
 - **The track's ARP at a high SPD plays one note** on a MULTI track.
 - **One MULTI track at a time** gets the DSP filter, and only on tracks 1-4.
-- **Opening the LAYERS table holds the buttons** while it reads the sets beside the loaded one from
-  the card: some seconds with a large set. The sound carries on.
+- **The LAYERS table's SET row holds the buttons** the first time the cursor reaches it, while it
+  reads the sets beside the loaded one from the card: some seconds with a large set. BUILD holds them
+  too. The sound carries on.
 - **The PERF window and the LAYERS table's SET row** are due a redesign.
 - **Not with DRUMMER** in the same build: both use the same hook.
 
@@ -512,6 +536,14 @@ Edit the `.c`, then regenerate its `.s` (`m68k-elf-gcc`; the flags are in each `
   once.
 - **Room for eight** — a waiting note makes room at 32 % of a frame, not 25 %: eight voices ring
   together.
+- **A mix keeps its loops** — BUILD carries each layer's loop point.
+- **LVL without clicks** — a voice keeps the level and layer of its own note; a level changed under a
+  sounding note glides there.
+- **Mute a layer** — the LAYERS table always shows eight columns; a muted layer's notes play the
+  nearest one.
+- **BUILD only a change** — with its progress on the screen; the sets beside the loaded one read only
+  when SET needs them.
+- **KEY LEVEL** — the keys above C3 quieter by a set amount an octave.
 
 ---
 

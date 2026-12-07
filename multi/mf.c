@@ -71,6 +71,7 @@ extern unsigned char mu_pidx, mu_pcs1;
 #define TEXTW ((void (*)(const void *, u32, int, int, int, const char *))0x40012bd8u)
 #define TWIDTH ((int (*)(const void *, int, const char *))0x40012f30u)
 #define SCRDIRTY U32(0x46c7c72cu)
+#define LCD_FLUSH ((void (*)(void))0x40013abcu)   /* the screen's layers composited and sent to the panel (the UI loop's, when SCRDIRTY) */
 #define NAMEED ((void (*)(u32, const char *, char *, u32, void (*)(u32)))0x4007e664u)
 #define PASTE ((void (*)(const void *, u32))0x40029a4cu)
 #define F_OPEN ((int (*)(void *, const char *, const char *, void *, u32))0x40016864u)
@@ -937,7 +938,7 @@ static void dk_set(u32 t, int v) {
 }
 u32 mf_voices(u32 t) { return t < 8u && MACHINE(t) == 5u ? pf_get(t, PF_VOICES) : 8u; }
 /* Z1: the MULTI window's rows: PERF's, FIXED VEL, then the set's preferences (MULTIWAV.TXT), INPUT last */
-enum { R_AMP, R_FILT, R_CURVE, R_FIXED, R_KEYT, R_LAYERS, R_BOUNDS, R_MODE, R_SPLITS, R_TRIG, R_INPUT, R_DKEY, R_N };
+enum { R_AMP, R_FILT, R_CURVE, R_FIXED, R_KEYT, R_LAYERS, R_BOUNDS, R_MODE, R_SPLITS, R_TRIG, R_INPUT, R_DKEY, R_KLVL, R_N };
 #define R_MW R_LAYERS
 static u32 rows_n(void) { return w_screen == 2 ? R_N : w_screen ? pre_n + 1 : dir_n; }
 static const char *row_name(u32 r) {
@@ -1135,7 +1136,7 @@ static void up(void) {
  * when the screen is left after a change. 0 in a field = auto: the slices' count, even splits, the top. */
 #define MW_MAX 8u          /* layers a note, at most (Y7: 6; Y8: 8) */
 enum { MW_SLICES, MW_EQUAL, MW_NB };
-struct mw_cfg { u8 layers, bounds, trig, split[7], mode; signed char lvl[8]; u8 ord[8]; };   /* Z6: ord, each layer's slice + 1 (0: its own) */   /* Y8: 8 layers, 7 splits; Y10: each layer's level, dB */   /* Y5: mode 0 VELOCITY, 1 CYCLE (round robins) */
+struct mw_cfg { u8 layers, bounds, trig, split[7], mode; signed char lvl[8]; u8 ord[8]; u8 mute; u8 klvl; };   /* AA: klvl, KEY LEVEL, half dB an octave above C3 */   /* ZX: mute, a bit a layer (bit 0 layer 1) */   /* Z6: ord, each layer's slice + 1 (0: its own) */   /* Y8: 8 layers, 7 splits; Y10: each layer's level, dB */   /* Y5: mode 0 VELOCITY, 1 CYCLE (round robins) */
 static struct mw_cfg mw_c[8] DATA;
 static char mw_seen[8][RLEN + 1] DATA;    /* the set whose MULTIWAV.TXT track t holds; "" none */
 static u8 mw_dirty DATA, mw_pick DATA;
@@ -1154,11 +1155,23 @@ static u32 mw_split(u32 t, u32 i, u32 L) { /* the velocity layer i + 1 starts at
     return mw_c[t].split[i] ? mw_c[t].split[i] : (128u * (i + 1u) + L / 2u) / L;
 }
 static u32 mw_trig(u32 t, u32 L) { return mw_c[t].trig && mw_c[t].trig <= L ? mw_c[t].trig : L; }
+/* ZX: a muted layer's notes play the nearest layer that is not muted, the softer one first (the table's layer
+ * numbers: LEVEL turned left on one mutes it, an X). With every layer muted the layer plays itself. */
+static u32 mw_unmuted(u32 t, u32 layer, u32 L) {
+    u32 m = mw_c[t].mute;
+    if (!(m >> layer & 1u)) return layer;
+    for (u32 d = 1; d < 8u; d++) {
+        if (layer >= d && !(m >> (layer - d) & 1u)) return layer - d;
+        if (layer + d < L && !(m >> (layer + d) & 1u)) return layer + d;
+    }
+    return layer;
+}
 
 static void mw_file(const char *set) {
     set_path(set, 0);
     u32 l = len(path); cpy(path + l, "/MULTIWAV.TXT", PATH_N - l);
 }
+#define KL_MAX 24u                               /* AA: KEY LEVEL's most, 12 dB an octave */
 static u32 mw_num(const char *t, u32 *i) {     /* the next decimal number on the line, 0 none */
     u32 v = 0;
     while (t[*i] == ' ') (*i)++;
@@ -1190,6 +1203,16 @@ static void mw_parse(const char *x, u32 n, struct mw_cfg *c) {
         else if (mw_starts(x, i, "ORDER")) {           /* Z6: the slice each layer plays, 1-based */
             j = i + 5;
             for (u32 k = 0; k < 8u; k++) { u32 v = mw_num(x, &j); if (!v) break; if (v <= 64u) c->ord[k] = (u8)v; }
+        }
+        else if (mw_starts(x, i, "MUTED")) {           /* ZX: the muted layers' numbers */
+            j = i + 5;
+            for (u32 k = 0; k < 8u; k++) { u32 v = mw_num(x, &j); if (!v) break; if (v <= MW_MAX) c->mute |= (u8)(1u << (v - 1u)); }
+        }
+        else if (mw_starts(x, i, "KEY LEVEL")) {       /* AA: dB an octave above C3, in halves: "KEY LEVEL 1.5" */
+            j = i + 9;
+            u32 v = mw_num(x, &j) * 2u;
+            if (x[j] == '.' && x[j + 1] >= '5') v++;
+            if (v <= KL_MAX) c->klvl = (u8)v;
         }
         else if (mw_starts(x, i, "TRIG LAYER")) { j = i + 10; u32 v = mw_num(x, &j); if (v >= 1u && v <= MW_MAX) c->trig = (u8)v; }
         else if (mw_starts(x, i, "VELOCITY SPLITS")) {
@@ -1246,6 +1269,17 @@ static u32 mw_text_L(u32 t, char *o, u32 L) {
     if (moved) {                                  /* Z6: layers played from other slices of the same files */
         for (m = "ORDER"; *m; m++) o[n++] = *m;
         for (u32 i = 0; i < L; i++) { o[n++] = ' '; n = (u32)(put_u(o + n, mw_c[t].ord[i] ? mw_c[t].ord[i] : i + 1u) - o); }
+        o[n++] = '\n';
+    }
+    if (mw_c[t].klvl) {                            /* AA: a line only when KEY LEVEL is on */
+        for (m = "KEY LEVEL "; *m; m++) o[n++] = *m;
+        n = (u32)(put_u(o + n, mw_c[t].klvl / 2u) - o);
+        if (mw_c[t].klvl & 1u) { o[n++] = '.'; o[n++] = '5'; }
+        o[n++] = '\n';
+    }
+    if (mw_c[t].mute & ((1u << L) - 1u)) {         /* ZX: a line only when a layer is muted */
+        for (m = "MUTED"; *m; m++) o[n++] = *m;
+        for (u32 i = 0; i < L; i++) if (mw_c[t].mute >> i & 1u) { o[n++] = ' '; n = (u32)(put_u(o + n, i + 1u) - o); }
         o[n++] = '\n';
     }
     return n;
@@ -1358,7 +1392,7 @@ void mw_st_loadmask_post(void) { ic_clear(); mw_reload(); }
  * FIXED VEL, and the set's preferences (Y1-Y9's MULTI PREFERENCES), seven at a time; INPUT last. */
 static void perf_draw(u32 s) {
     static const char *const rn[R_N] = {"AMP VEL", "FILT VEL", "VEL CURVE", "FIXED VEL", "KEYTRACK", "LAYERS", "BOUNDS",
-                                        "MODE", "VELOCITY SPLITS", "TRIG LAYER", "INPUT", "DEC TRACK"};
+                                        "MODE", "VELOCITY SPLITS", "TRIG LAYER", "INPUT", "DEC TRACK", "KEY LEVEL"};
     static const char *const cv[4] = {"LIN", "SOFT", "HARD", "FIXED"};
     extern u8 mw_in_t, mw_in_vel, mw_in_layer;
     extern u32 mw_notes;
@@ -1389,6 +1423,17 @@ static void perf_draw(u32 s) {
         if (k == R_CURVE) cpy(v, cv[pf_get(t, PF_CURVE)], sizeof v);
         else if (k == R_FIXED) { u32 f = fv_get(t); if (f) *put_u(v, f) = 0; else cpy(v, "OFF", sizeof v); }
         else if (k == R_DKEY) *put_u(v, dk_get(t)) = 0;
+        else if (k == R_KLVL) {                  /* AA: OFF, or the dB an octave the keys above C3 lose */
+            u32 kl = mw_c[t].klvl;
+            if (!mw_ok) cpy(v, "-", sizeof v);
+            else if (!kl) cpy(v, "OFF", sizeof v);
+            else {
+                q = put_u(v, kl / 2u);
+                if (kl & 1u) { *q++ = '.'; *q++ = '5'; }
+                for (const char *m = " DB/OCT"; *m; m++) *q++ = *m;
+                *q = 0;
+            }
+        }
         else if (k < R_MW) *put_u(v, pf_get(t, k == R_KEYT ? PF_KEYT : k)) = 0;
         else if (k == R_INPUT) {                 /* Y9: the last note's velocity (after VEL CURVE) and its layer */
             if (mw_in_t != t || !mw_notes) *q++ = '-';
@@ -1490,13 +1535,26 @@ static void mw_turn(u32 k, int delta) {
     w_draw();
 }
 /* Y10: LAYERS, the table: a column per layer (VEL, the velocity it starts at; LVL, its level in dB), knob A turns
- * VEL, B LVL -- a row a knob, so more rows can come. LEFT / RIGHT pick the layer, NO goes back. */
+ * VEL, B LVL -- a row a knob, so more rows can come. LEFT / RIGHT pick the layer, NO goes back.
+ * ZX: eight columns always. A layer the set does not use is an X with empty cells; on the layer numbers LEVEL
+ * turned left mutes the cursor's layer (an X, its cells kept) and right brings it back. */
 #define MW_TROWS 3
 #define MW_AUD 3u          /* Z7: the cursor on the layer numbers: notes audition the cursor's layer */
 static void ms_code(u32 c, char *o);
 static void ms_turn(u32 c, int delta);
 extern u8 mw_src[8], ms_lay[8];
 extern u32 ms_n, ms_own;
+extern u8 ms_got;
+/* ZY: the table's layers are not the loaded set's own (a layer from another set, a layer added, fewer layers
+ * than its files hold): what YES builds. Before the sets are read (ms_got 0) the set's layers are its slot's slices. */
+static int ms_changed(void) {
+    u32 t = w_t;
+    u32 own = ms_got ? (ms_n ? ms_lay[ms_own] : mw_tw) : mw_c[t].bounds == MW_EQUAL ? mw_tw : mw_slices(mw_track_slot(t));
+    if (!own) own = mw_tw;
+    if (mw_tw != own) return 1;
+    for (u32 c = 0; c < mw_tw; c++) if ((mw_src[c] >> 4) != ms_own) return 1;
+    return 0;
+}
 static void mw_tdraw(u32 s) {
     static const char *const rn[MW_TROWS] = {"VEL", "LVL", "SET"};
     u32 t = w_t, L = mw_tw ? mw_tw : mw_L(t);
@@ -1520,15 +1578,21 @@ static void mw_tdraw(u32 s) {
     }
     mw_shown_notes = mw_notes;
     box(s, 0, 0, 127, 6, -1);
-    int cw = (128 - 14) / (int)L, x0 = 128 - cw * (int)L;
+    int cw = (128 - 14) / 8, x0 = 128 - cw * 8;
     put(s, 1, 9, "L");
     for (u32 k = 0; k < MW_TROWS; k++) put(s, 1, 20 + 10 * (int)k, rn[k]);
     box(s, 0, 16, 127, 16, 1);
-    for (u32 c = 0; c < L; c++) {
+    for (u32 c = 0; c < 8u; c++) {
         int a = x0 + cw * (int)c + 1, b = a + cw - 2, on = c == mw_col;
         for (int y = 9; y < 52; y += 2) box(s, a - 1, y, a - 1, y, 1);
         char v[8];
-        *put_u(v, c + 1u) = 0;
+        if (c >= L) {                            /* ZX: a layer the set does not use */
+            put(s, a + (b - a + 1 - wid("X")) / 2, 9, "X");
+            for (u32 k = 0; k < MW_TROWS; k++) put(s, a + (b - a + 1 - wid("-")) / 2, 20 + 10 * (int)k, "-");
+            continue;
+        }
+        if (mw_c[t].mute >> c & 1u) cpy(v, "X", sizeof v);
+        else *put_u(v, c + 1u) = 0;
         put(s, a + (b - a + 1 - wid(v)) / 2, 9, v);
         if ((int)c == lit || (on && mw_trow == MW_AUD)) {   /* the layer heard; Z7: the audition cursor */
             int x = a + (b - a + 1 - wid(v)) / 2;
@@ -1554,25 +1618,35 @@ static void mw_tdraw(u32 s) {
         }
         if (on) box(s, a, 8, b, 50, -1);
     }
-    int changed = mw_tw != (ms_n ? ms_lay[ms_own] : L);
-    for (u32 c = 0; c < mw_tw && !changed; c++) changed = (mw_src[c] >> 4) != ms_own;   /* Z6: the loaded set's own layers play at once */
+    int changed = ms_changed();                   /* Z6: the loaded set's own layers play at once */
     if (w_note) put(s, 1, 58, w_note);
     else if (mw_trow == MW_AUD) {                 /* Z7 */
         char f[24], *q = f;
-        const char *m = "AUDITION: LAYER ";
+        const char *m = "LAYER ";
         while (*m) *q++ = *m++;
-        q = put_u(q, mw_col + 1u); *q = 0;
+        q = put_u(q, mw_col + 1u);
+        if (mw_c[t].mute >> mw_col & 1u) for (m = " MUTED"; *m; m++) *q++ = *m;
+        *q = 0;
         put(s, 1, 58, f);
-        put(s, 127 - wid("L/R:NEXT"), 58, "L/R:NEXT");
+        put(s, 127 - wid("LEVEL:MUTE"), 58, "LEVEL:MUTE");
     }
     else if (changed) put(s, 1, 58, "SETS CHANGED: YES BUILDS");   /* Z5: SET takes effect in the mix */
-    else { put(s, 1, 58, "YES:BUILD NO:BACK"); put(s, 127 - wid("LEVEL:EDIT"), 58, "LEVEL:EDIT"); }
+    else { put(s, 1, 58, "NO:BACK"); put(s, 127 - wid("LEVEL:EDIT"), 58, "LEVEL:EDIT"); }   /* ZY: YES builds a changed table only */
     box(s, 0, 57, 127, 63, -1);
     SCRDIRTY = 1;
 }
 static void mw_tturn(u32 knob, int delta) {
     u32 t = w_t, L = mw_tw ? mw_tw : mw_L(t), c = mw_col;
     struct mw_cfg *cf = &mw_c[t];
+    if (knob == MW_AUD) {                        /* ZX: on the layer numbers: left mutes the layer, right brings it back */
+        u32 m = delta < 0 ? cf->mute | 1u << c : cf->mute & ~(1u << c);
+        if (c >= L || m == cf->mute) return;
+        if ((m & ((1u << L) - 1u)) == (1u << L) - 1u) { w_note = "ONE LAYER MUST PLAY"; w_draw(); return; }
+        cf->mute = (u8)m;
+        mw_dirty = 1; vg_bump();
+        w_draw();
+        return;
+    }
     if (knob == 0u) {
         if (!c || cf->mode || L < 2u) return;
         u32 n = L - 1u, sp[7];
@@ -1605,6 +1679,9 @@ static char ms_pre[MS_MAX][NLEN + 1];    /* their files' name before the note ("
 static char ms_ext[MS_MAX][6];           /* their files' extension (".wav") */
 u8 ms_lay[MS_MAX];                       /* their layers (the first file's .ot slices) */
 u32 ms_n DATA, ms_own DATA;
+u8 ms_got DATA;                          /* ZY: the sets beside the loaded one are read (ms_gather), for ms_for's set on track ms_for_t */
+static u8 ms_for_t DATA;
+static char ms_for[RLEN + 1];
 u8 mw_src[8] DATA;                /* the table's layer c: set << 4 | its layer */
 static char ms_par[RLEN + 1];            /* the sets' folder under AUDIO/MULTI */
 static char ms_note[NMAX][6];            /* the loaded set's notes, as its files name them */
@@ -1699,6 +1776,7 @@ static void ms_gather(u32 t) {
     cpy(ms_par, set, RLEN + 1);
     ms_par[b ? b - 1 : 0] = 0;
     ms_n = 0; ms_own = 0; ms_nn = 0;
+    ms_got = 1; ms_for_t = (u8)t; cpy(ms_for, set, RLEN + 1);
     if (!ms_scan(set, own, pre, ext, 1)) return;
     static char cand[16][NLEN + 1];          /* the folder's sets, by name (not the window's list: it stays) */
     u32 n = 0;
@@ -1743,13 +1821,41 @@ static void ms_gather(u32 t) {
     if (tw > MW_MAX) tw = MW_MAX;
     mw_tw = (u8)(tw ? tw : 1u);
 }
-static void ms_code(u32 c, char *o) {          /* "A3" */
+/* ZY: the table opens without reading the other sets (a folder of sixteen is a second of the card): each layer
+ * the loaded set's own, by its ORDER. The sets are read (ms_gather) when the cursor comes to the SET row, RIGHT
+ * adds a layer or YES asks for a build, and kept while the track holds that set. */
+static void ms_open(u32 t) {
+    if (ms_got && ms_for_t == t && eq(ms_for, mw_seen[t]) && ms_n) {
+        for (u32 c = 0; c < 8u; c++) {
+            u32 k = mw_c[t].ord[c] ? mw_c[t].ord[c] - 1u : c;
+            if (k >= ms_lay[ms_own]) k = ms_lay[ms_own] - 1u;
+            mw_src[c] = (u8)(ms_own << 4 | k);
+        }
+        u32 tw = ms_lay[ms_own];
+        if (mw_c[t].layers && mw_c[t].layers < tw) tw = mw_c[t].layers;
+        if (tw > MW_MAX) tw = MW_MAX;
+        mw_tw = (u8)(tw ? tw : 1u);
+        return;
+    }
+    ms_got = 0; ms_n = 0; ms_own = 0; ms_nn = 0;
+    u32 tw = mw_L(t), n = mw_c[t].bounds == MW_EQUAL ? 4u : mw_slices(mw_track_slot(t));
+    if (!tw) tw = 1;
+    for (u32 c = 0; c < 8u; c++) {
+        u32 k = mw_c[t].ord[c] ? mw_c[t].ord[c] - 1u : c;
+        if (n && k >= n) k = n - 1u;
+        mw_src[c] = (u8)(k & 15u);
+    }
+    mw_tw = (u8)tw;
+}
+static void ms_need(u32 t) { if (!ms_got) ms_gather(t); }
+static void ms_code(u32 c, char *o) {          /* "A3"; the layer alone before the sets are read */
     u32 v = mw_src[c];
-    *o++ = (char)('A' + (v >> 4));
+    if (ms_n) *o++ = (char)('A' + (v >> 4));
     *put_u(o, (v & 15u) + 1u) = 0;
 }
 /* knob C on layer c: the next or previous source, A1 .. A4, B1 .. */
 static void ms_turn(u32 c, int delta) {
+    ms_need(w_t);
     if (!ms_n) { note("NO SETS WITH THESE NOTES"); return; }
     u32 si = mw_src[c] >> 4, k = mw_src[c] & 15u;
     if (delta > 0) { if (++k >= ms_lay[si] || k > 15u) { k = 0; si = (si + 1u) % ms_n; } }
@@ -1801,9 +1907,9 @@ static void ms_outfile(const char *note, const char *ext) {   /* path = <mix>/<p
     cpy(path + l, ext, PATH_N - l);
 }
 static int ms_note_build(u32 L, const char *note) {
-    static u32 st[8], fr[8], dat[8], tot;
+    static u32 st[8], fr[8], dat[8], lp[8], tot, lpon;   /* ZV: lp a slice's loop point from its start (none: all ones), lpon a source's LOOP attribute */
     static u8 fmt[16], f0[16];
-    tot = 0;
+    tot = 0; lpon = 0;
     for (u32 c = 0; c < L; c++) {               /* each layer's slice: its frames and its source's format */
         u32 si = mw_src[c] >> 4, k = mw_src[c] & 15u;
         if (!ms_read_ot(si, note)) { ms_err = "A SOURCE HAS NO .OT"; return 0; }
@@ -1812,6 +1918,9 @@ static int ms_note_build(u32 L, const char *note) {
         u32 en = be32(ms_ot + 62 + 12 * k);
         if (en <= st[c]) { ms_err = "AN EMPTY SLICE"; return 0; }
         fr[c] = en - st[c];
+        u32 sl = be32(ms_ot + 66 + 12 * k);
+        lp[c] = sl >= st[c] && sl < en ? sl - st[c] : 0xffffffffu;
+        if (be32(ms_ot + 39) && lp[c] != 0xffffffffu) lpon = 1;
         ms_file(si, note, ms_ext[si]);
         if (F_OPEN(fobj2, path, "r", iob2, sizeof iob2) < 0) { ms_err = "CAN'T OPEN A SOURCE"; return 0; }
         int ok = F_READ(fobj2, cpbuf, 512) == 1 && wav_head(cpbuf, 512, fmt, &dat[c]);
@@ -1860,10 +1969,11 @@ static int ms_note_build(u32 L, const char *note) {
     u32 i = 20;
     ot[i++] = 0; ot[i++] = 2; ot[i++] = 1;
     ms_put32(ot + i, 2880); i += 4; ms_put32(ot + i, bars); i += 4; ms_put32(ot + i, bars); i += 4;
-    i += 8; ot[i++] = 0; ot[i++] = 48; ot[i++] = 0xff; i += 4; ms_put32(ot + i, tot); i += 4; i += 4;
+    i += 4; ms_put32(ot + i, lpon); i += 4; ot[i++] = 0; ot[i++] = 48; ot[i++] = 0xff; i += 4; ms_put32(ot + i, tot); i += 4; i += 4;
     for (u32 c = 0, at = 0; c < L; c++) {
+        ms_put32(ot + 66 + 12 * c, lp[c] == 0xffffffffu ? lp[c] : at + lp[c]);   /* ZV: a looped source's layer loops in the mix too */
         ms_put32(ot + 58 + 12 * c, at); at += fr[c];
-        ms_put32(ot + 62 + 12 * c, at); ms_put32(ot + 66 + 12 * c, 0xffffffffu);
+        ms_put32(ot + 62 + 12 * c, at);
     }
     ms_put32(ot + 826, L);
     u32 sum = 0;
@@ -1878,7 +1988,11 @@ static int ms_note_build(u32 L, const char *note) {
 }
 /* YES on the table: the mix built and loaded */
 static void ms_build(void) {
-    u32 t = w_t, L = mw_tw;
+    u32 t = w_t;
+    static char pm[24];
+    ms_need(t);
+    u32 L = mw_tw;
+    if (!ms_changed()) { note("NOTHING TO BUILD"); return; }   /* ZY: the loaded set as it is: no copy of it */
     if (!ms_n || !ms_nn) { note("NO SETS WITH THESE NOTES"); return; }
     if (L < 1u) L = 1;
     /* the name: <set> MIX beside it; a mix's own build alternates <set> MIX / <set> MIX B */
@@ -1899,7 +2013,13 @@ static void ms_build(void) {
     set_path(ms_out, 0);
     MKDIR(path);
     ms_err = 0;
-    for (u32 i = 0; i < ms_nn; i++) if (!ms_note_build(L, ms_note[i])) break;
+    for (u32 i = 0; i < ms_nn; i++) {
+        SPRINTF(pm, "BUILDING %d/%d", (int)(i + 1u), (int)ms_nn);   /* ZY: the build's progress, a file a note */
+        w_note = pm; w_draw();
+        if (U32(0x460d1a54u) != 2u) { LCD_FLUSH(); SCRDIRTY = 0; }   /* the UI loop sends a frame between keys only: sent here */
+        if (!ms_note_build(L, ms_note[i])) break;
+    }
+    w_note = 0;
     if (ms_err) { popup2("BUILD FAILED", ms_err); return; }
     /* its MULTIWAV.TXT: the table's settings, slices */
     struct mw_cfg keep = mw_c[t];
@@ -1947,6 +2067,7 @@ void mf_k_ud(u32 key) {
         if (key == 0x33) { if (mw_trow == MW_AUD) return; mw_trow = mw_trow ? (u8)(mw_trow - 1u) : (u8)MW_AUD; }
         else if (mw_trow == MW_AUD) mw_trow = 0;
         else if (mw_trow + 1u < MW_TROWS) mw_trow++;
+        if (mw_trow == 2u) ms_need(w_t);          /* ZY: the SET row: the sets beside this one, read now */
         w_draw();
         return;
     }
@@ -1965,13 +2086,22 @@ void mf_k_ud(u32 key) {
 void mf_k_enc(u32 index, int delta) {
     (void)index;
     if (!w_win) { w_closed(); return; }
-    if (w_screen == 5) { if (index == 6u && mw_trow < MW_TROWS) { w_note = 0; mw_tturn(mw_trow, delta); } return; }   /* Z5: LEVEL edits the cursor's cell */
+    if (w_screen == 5) { if (index == 6u) { w_note = 0; mw_tturn(mw_trow, delta); } return; }   /* Z5: LEVEL edits the cursor's cell */
     if (w_screen == 2) {                        /* X4: a value; on the bar, VOICES. Z5: LEVEL only */
         if (index != 6u) return;
         w_note = 0;
         if (w_bar == 1 || w_bar == 3) return;
         if (!w_bar && w_sel == R_FIXED) { fv_set(w_t, (int)fv_get(w_t) + delta); w_draw(); return; }
         if (!w_bar && w_sel == R_DKEY) { dk_set(w_t, (int)dk_get(w_t) + delta); w_draw(); return; }
+        if (!w_bar && w_sel == R_KLVL) {         /* AA: KEY LEVEL, a half dB an octave a click */
+            if (!mw_ok) { note("LOAD A SET FIRST"); return; }
+            int v = (int)mw_c[w_t].klvl + (delta > 0 ? 1 : -1);
+            if (v < 0 || v > (int)KL_MAX) return;
+            mw_c[w_t].klvl = (u8)v;
+            mw_dirty = 1; vg_bump();
+            w_draw();
+            return;
+        }
         if (!w_bar && w_sel >= R_MW) { mw_turn(w_sel - R_MW, delta); return; }
         u32 i = w_bar == 2 ? PF_VOICES : w_sel == R_KEYT ? PF_KEYT : w_sel;
         int st = i == PF_CURVE || i == PF_VOICES ? (delta > 0 ? 1 : -1) : delta;
@@ -2009,6 +2139,7 @@ void mf_k_right(void) {
     }
     if (w_screen == 3) return;
     if (w_screen == 5) {                       /* Z2: RIGHT past the last layer adds one (up to 8) */
+        if (mw_col + 1u >= mw_tw && mw_tw < MW_MAX) ms_need(w_t);   /* ZY: a layer to add: the sets read now */
         if (mw_col + 1u < mw_tw) { mw_col++; mw_edit = 0xff; w_note = 0; w_draw(); }
         else if (mw_tw < MW_MAX && ms_n) {
             u32 p = mw_src[mw_tw - 1u], si = p >> 4, k = (p & 15u) + 1u;
@@ -2178,7 +2309,7 @@ void mf_k_yes(void) {
         if (w_bar == 1) perf_files(0);
         else if (w_bar == 3 || (!w_bar && w_sel == R_SPLITS)) {    /* Y10: the LAYERS table */
             if (!mw_ok) { note("LOAD A SET FIRST"); return; }
-            w_screen = 5; mw_col = 0; mw_trow = MW_AUD; mw_edit = 0xff; w_note = 0; ms_gather(w_t); w_draw();
+            w_screen = 5; mw_col = 0; mw_trow = MW_AUD; mw_edit = 0xff; w_note = 0; ms_open(w_t); w_draw();
         }
         return;
     }
@@ -2380,6 +2511,7 @@ static int fits(u32 s0, u32 n, u32 old0, u32 old1, int have) {
 static int make_cycles(const char *set, const char *file);
 static int load_set(u32 t, const char *set) {
     static char old[RLEN + 1], tmp[RLEN + 1];
+    ms_got = 0;                        /* ZY: the table's sets are read again for the set loaded */
     cpy(ld_dir, set, RLEN + 1);
     set_path(ld_dir, 0);
     int n = scan(K_AUDIO);
@@ -2829,11 +2961,16 @@ u32 mf_dec_step(u32 x, u32 l, u32 sus, u32 v) {
 }
 /* X4: a key's velocity through VEL CURVE (0 none seen) */
 static u32 isq(u32 x) { u32 r = 0; while ((r + 1u) * (r + 1u) <= x) r++; return r; }
-static u32 kv(u32 t, u32 o) {
+/* ZW: a voice's velocity and layer are its own: taken when it starts (mf_vg_press, from mflt_press; its key's
+ * layer is picked at the arm, before) and moved with it to its extension slot. They were its key's (kvel and
+ * mw_klay through mu_env_note): a key struck again while its old voice faded gave that voice the new note's
+ * velocity and layer level in one step, a click with layers at different levels. vg_cur: the factor the voice's
+ * last chunk ended at (0: none yet), for mf_velg's glide. */
+static u8 vg_vel[64] DATA, vg_lay[64] DATA;
+static u32 vg_cur[64] DATA;
+static u32 kv_raw(u32 t, u32 k) {
     u32 f = fv_get(t);
     if (f) return f;                             /* Z1: FIXED VEL, every note, a trig's too */
-    if (o < 0x80u || o == 0xffu) return 0;
-    u32 k = kvel[t][o - 0x80u];
     if (!k) return 0;
     switch (pf_get(t, PF_CURVE)) {
     case 1: return isq(k * 127u);                /* SOFT */
@@ -2842,42 +2979,75 @@ static u32 kv(u32 t, u32 o) {
     default: return k;
     }
 }
+static u32 kv(u32 t, u32 o) { return kv_raw(t, o < 0x80u || o == 0xffu ? 0u : kvel[t][o - 0x80u]); }
 static u32 velf(u32 t, u32 v) {
     u32 d = pf_get(t, PF_AMP), k;
-    if (!d || !(k = kv(t, mu_env_note[t * 8u + v]))) return 65536u;
+    if (!d || !(k = kv_raw(t, vg_vel[t * 8u + v]))) return 65536u;
     return 65536u - d * (127u - k) * 65536u / (127u * 127u);
 }
 /* X4: FILT VEL, for mflt.c: the factor (Q16) on voice x's filter envelope amount */
 static u32 fvelf_calc(u32 t, u32 x) {
     u32 d, k;
-    if (MACHINE(t) != 5u || !(d = pf_get(t, PF_FILT)) || !(k = kv(t, mu_env_note[x]))) return 65536u;
+    if (MACHINE(t) != 5u || !(d = pf_get(t, PF_FILT)) || !(k = kv_raw(t, vg_vel[x]))) return 65536u;
     return 65536u - d * (127u - k) * 65536u / (127u * 127u);
 }
 u32 mf_fvelf(u32 t, u32 x) {
     if (t > 7u || x > 63u) return 65536u;
-    u32 key = vg_gen << 8 | mu_env_note[x];
-    if (vf_seen[x] != key) { vf_f[x] = fvelf_calc(t, x); vf_seen[x] = key; }
+    if (vf_seen[x] != vg_gen) { vf_f[x] = fvelf_calc(t, x); vf_seen[x] = vg_gen; }
     return vf_f[x];
 }
 /* Y10: a layer's level, 10^(dB / 20) in Q16, -12..+12 dB */
 static const u32 mw_db[25] = {16462, 18471, 20724, 23253, 26090, 29274, 32846, 36854, 41350, 46396, 52057, 58409, 65536,
     73533, 82505, 92572, 103868, 116541, 130762, 146717, 164619, 184706, 207243, 232530, 260904};
 static u32 mw_lvlf(u32 t, u32 v);
+/* AA: KEY LEVEL: a voice whose note is above C3 (48) is quieter by the set's dB an octave (mw_cfg.klvl, in half dB):
+ * 10^(-klvl (n - 48) / 480) in Q16, a whole-dB table times a 24th-of-a-dB one; 60 dB at most. vg_key is the voice's
+ * note (0xff: a trig, no note), taken at its press and moved with it (mf_vg_press). */
+static u8 vg_key[64] DATA;
+static u32 mw_keyf(u32 t, u32 v) {
+    static const u16 kw[61] = {65535, 58409, 52057, 46396, 41350, 36854, 32846, 29274, 26090, 23253, 20724, 18471, 16462, 14672,
+        13076, 11654, 10387, 9257, 8250, 7353, 6554, 5841, 5206, 4640, 4135, 3685, 3285, 2927, 2609, 2325, 2072, 1847, 1646,
+        1467, 1308, 1165, 1039, 926, 825, 735, 655, 584, 521, 464, 414, 369, 328, 293, 261, 233, 207, 185, 165, 147, 131, 117,
+        104, 93, 83, 74, 66};
+    static const u16 kr[24] = {65535, 65222, 64910, 64599, 64290, 63983, 63676, 63372, 63068, 62767, 62466, 62167, 61870, 61574,
+        61279, 60986, 60694, 60404, 60115, 59827, 59541, 59256, 58972, 58690};
+    u32 kl = mw_c[t].klvl, n = vg_key[t * 8u + v];
+    if (!kl || n == 0xffu || n <= 48u) return 65536u;
+    u32 d = kl * (n - 48u), w = d / 24u;
+    if (w >= 60u) return kw[60];
+    return (u32)kw[w] * kr[d - 24u * w] >> 16;
+}
 u32 mf_velg(u32 t, u32 v, u32 g) {
     if (t > 7u || v > 7u) return g;
-    u32 x = t * 8u + v, key = vg_gen << 8 | mu_env_note[x], f;
-    if (vg_seen[x] == key) f = vg_f[x];
+    u32 x = t * 8u + v, f, c;
+    if (vg_seen[x] == vg_gen) f = vg_f[x];
     else {
         u32 lf = mw_lvlf(t, v);
         f = velf(t, v);
         if (lf != 65536u) f = (f >> 4) * (lf >> 4) >> 8;   /* Y10: times the layer's level (f at most 4 x) */
-        vg_f[x] = f; vg_seen[x] = key;
+        lf = mw_keyf(t, v);
+        if (lf != 65536u) f = (f >> 4) * (lf >> 4) >> 8;   /* AA: times KEY LEVEL's */
+        vg_f[x] = f; vg_seen[x] = vg_gen;
     }
-    /* ZG: ZD's glide from the slot's last factor (vg_prev) is out: a note moved to another slot (a new note
-     * while it sounds) glided from the slot's previous voice's factor (Zach's unit clicked with it). */
-    if (f == 65536u) return g;
-    mu_g0 = (mu_g0 >> 2) * (f >> 2) >> 12;
-    return (g >> 2) * (f >> 2) >> 12;
+    /* ZW: a factor that changed under a sounding voice (LVL or VEL > LEVEL turned while it plays) is reached an
+     * eighth of the way a chunk, from the factor the voice's own last chunk ended at (vg_cur, which moves with the
+     * voice: ZD's glide from the slot's last factor took another voice's, and clicked). It was one step. The chunk
+     * runs from the last gain at the last factor to this gain at this one. */
+    c = vg_cur[x];
+    if (!c) c = f;                               /* the voice's first chunk: its factor at once */
+    if (c != f) {
+        int d = (int)f - (int)c;
+        f = d > 64 || d < -64 ? (u32)((int)c + d / 8) : f;
+    }
+    vg_cur[x] = f;
+    if (f == 65536u && c == 65536u) return g;
+    mu_g0 = (mu_g0 >> 2) * (c >> 2) >> 12;
+    g = (g >> 2) * (f >> 2) >> 12;
+    /* ZW: full is the most a voice plays (every gain loop, and the DSP's, plays 65536 and over as full), so a
+     * layer over 0 dB is held there: the gain a fade starts from was the unheld one, a step up at the chunk the
+     * held gain came under full (a click as a note of a raised layer let go, the louder the shorter REL). */
+    if (mu_g0 > 65536u) mu_g0 = 65536u;
+    return g > 65536u ? 65536u : g;
 }
 
 /* ---- MULTIWAV (Y0): velocity layers, one file a note, its layers as the file's slices (the .ot beside it).
@@ -2952,7 +3122,10 @@ u32 mw_strt(u32 t, u32 owner, u32 slot) {
     if (L > n) L = n;
     if (!L) L = 1;
     v = kv(t, o);
-    if (mw_c[t].mode) layer = mw_rr[t]++ % L;   /* Y5: CYCLE, each note the next round robin */
+    if (mw_c[t].mode) {                       /* Y5: CYCLE, each note the next round robin; ZX: of those not muted */
+        layer = mw_rr[t]++ % L;
+        for (u32 i = 1; i < L && (mw_c[t].mute >> layer & 1u); i++) layer = mw_rr[t]++ % L;
+    }
     else if (!v) layer = mw_trig(t, L) - 1u;
     else {
         layer = 0;
@@ -2962,6 +3135,7 @@ u32 mw_strt(u32 t, u32 owner, u32 slot) {
     {   /* Z7: the LAYERS table's audition row: every note plays the cursor's layer */
         if (w_win && w_screen == 5u && w_t == t && mw_trow == MW_AUD && mw_col < L) layer = mw_col;
     }
+    if (mw_c[t].mute) layer = mw_unmuted(t, layer, L);   /* ZX: a muted layer's note plays the nearest one that is not */
     mw_notes++;
     mw_last = 2u * layer;
     mw_in_t = (u8)t; mw_in_vel = (u8)v; mw_in_layer = (u8)layer;
@@ -2980,10 +3154,25 @@ void mw_frame(void) {
     for (u32 t = 0; t < 8u; t++) if (mw_on[t]) U8(base + 48u * t + 25u) = 1;
 }
 
-/* Y10: voice v of track t: its layer's level (Q16), from the layer its key's note played */
+/* ZW: a new primary on track t (owner: its key); the old one moved to extension slot e (0..6), 255 none.
+ * mflt_press calls it, with its arguments. */
+void mf_vg_press(u32 t, u32 owner, u32 e) {
+    if (t > 7u) return;
+    u32 b = t * 8u, o = owner & 0xffu;
+    if (e < 7u) {
+        u32 x = b + 1u + e;
+        vg_vel[x] = vg_vel[b]; vg_lay[x] = vg_lay[b]; vg_cur[x] = vg_cur[b]; vg_key[x] = vg_key[b];
+        vg_f[x] = vg_f[b]; vg_seen[x] = vg_seen[b]; vf_f[x] = vf_f[b]; vf_seen[x] = vf_seen[b];
+    }
+    vg_vel[b] = o < 0x80u || o == 0xffu ? 0u : kvel[t][o - 0x80u];
+    vg_lay[b] = mw_klay[t][o];
+    vg_key[b] = o == 0xffu ? 0xffu : o < 136u ? (u8)(36u + o) : (u8)(o - 0x80u);   /* as DEC TRACK reads a key (dec_share) */
+    vg_cur[b] = 0; vg_seen[b] = 0; vf_seen[b] = 0;
+}
+/* Y10: voice v of track t: its layer's level (Q16), from the layer its note played */
 static u32 mw_lvlf(u32 t, u32 v) {
     if (!mw_on[t]) return 65536u;
-    u32 k = mw_klay[t][mu_env_note[t * 8u + v]];
+    u32 k = vg_lay[t * 8u + v];                  /* ZW: the voice's own (mf_vg_press) */
     if (!k || k > 8u) return 65536u;
     int d = mw_c[t].lvl[k - 1u];
     return mw_db[d + 12];

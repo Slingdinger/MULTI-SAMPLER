@@ -240,8 +240,10 @@ unsigned short vl_fw DATA;
 static u32 vl_fc DATA, vl_seen[64] DATA, fk_inc[64] DATA;
 static unsigned short vl_last[64] DATA, fk_ver[64] DATA;
 static u8 vl_fid DATA;
+extern void mf_vg_press(u32 t, u32 owner, u32 e);
 void mflt_press(u32 t, u32 owner, u32 e) {
     if (t > 7) return;
+    mf_vg_press(t, owner, e);                    /* ZW: the voice's velocity and layer move with it (mf.c) */
     mu_trig[t] = 1;                              /* 261: the next chunk's jump is declicked */
     h_notes++; h_cn++;
     u32 b = t * 8u;

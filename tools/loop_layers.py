@@ -3,7 +3,7 @@
 rings on from the loop and the files are shorter.
 
     python3 loop_layers.py <set dir> <out dir> [--seconds 2.0] [--loop 0.5] [--preview NOTE]
-                                               [--loud-seconds 4.3] [--loud-from 5] [--settle 1.5]
+                                               [--loud-seconds 4.3] [--loud-from 5] [--settle 1.5] [--settle-from 1]
 
 In:  a packed set (<NAME> <note>.wav + .ot, its layers the .ot's slices; pack_multiwav.py / pack_eti.py).
 Out: the same files, each layer [0, end) with a loop [start, end):
@@ -17,7 +17,10 @@ Out: the same files, each layer [0, end) with a loop [start, end):
     to LOUD SECONDS at the top layer;
   - --settle S: on those layers the loop gets the tone the note would have S seconds later still: every band
     falls on at its own rate against the strongest band's (the level stays), brought in over the 1.5 s before
-    the loop, so the bite goes on dying down to where the loop holds it.
+    the loop, so the bite goes on dying down to where the loop holds it. --settle-from N: from layer N up
+    (default --loud-from; 1 settles every layer: a soft low note's tine overtones, which the loop would hold).
+  - after each layer's end come 64 frames of its loop's start, outside the slice (a pitched note's reader can
+    interpolate a frame or two past the end, and would play the next layer's silence there: a tick a wrap);
   The .ot carries each slice's loop point and the file's LOOP attribute ON (a track's LOOP AUTO then loops it).
 --preview NOTE writes <out dir>/preview <NOTE> L<n>.wav instead: the layer as it was, a second of silence, then
   the looped layer held 10 s under a decay of the note's own rate (what the AMP page's DEC does on the unit)."""
@@ -156,12 +159,15 @@ def held(out, s, k, secs):
     return x
 
 
+PAD = 64
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("src", type=pathlib.Path); ap.add_argument("dst", type=pathlib.Path)
     ap.add_argument("--seconds", type=float, default=2.0); ap.add_argument("--loop", type=float, default=0.5)
     ap.add_argument("--preview"); ap.add_argument("--bits", type=int, default=16)
     ap.add_argument("--loud-seconds", type=float); ap.add_argument("--loud-from", type=int, default=5)
-    ap.add_argument("--settle", type=float, default=0.0)
+    ap.add_argument("--settle", type=float, default=0.0); ap.add_argument("--settle-from", type=int)
     a = ap.parse_args()
     a.dst.mkdir(parents=True, exist_ok=True)
     total = 0; worst = 1.0
@@ -176,13 +182,15 @@ def main():
             secs = a.seconds; loud = i + 1 >= a.loud_from
             if a.loud_seconds and loud:
                 secs += (a.loud_seconds - a.seconds) * (i + 2 - a.loud_from) / (len(ot) + 1 - a.loud_from)
-            secs = min(secs, (en - st) / RATE - 0.15)
-            out, s, k, c = loop_layer(x[st:en], f0, secs, a.loop, settle=a.settle if loud else 0.0)
+            secs = min(secs, (en - st) / RATE - max(0.15, 9.5 / f0 + 0.11))   # room past the loop for the match's window (a low note's is long)
+            out, s, k, c = loop_layer(x[st:en], f0, secs, a.loop, settle=a.settle if i + 1 >= (a.settle_from or a.loud_from) else 0.0)
             worst = min(worst, c); line.append(f"{len(out) / RATE:.2f}s/{(len(out) - s) / RATE:.2f} {c:.3f}")
             if a.preview:
                 gap = np.zeros(RATE, np.float32)
                 write_wav(a.dst / f"preview {note} L{i + 1}.wav", np.concatenate([x[st:en], gap, held(out, s, k, 10.0)]), 16)
             parts.append(out); sl.append((at, at + len(out), at + s)); at += len(out)
+            parts.append(out[s:s + PAD]); at += PAD      # past the slice's end the loop goes on: a reader that
+            #                                               interpolates a frame or two past the end reads the loop's start
         print(f"{wav.stem}: " + "  ".join(line), flush=True)
         if not a.preview:
             y = np.concatenate(parts); out_p = a.dst / wav.name

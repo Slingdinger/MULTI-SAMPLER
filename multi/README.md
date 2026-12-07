@@ -188,6 +188,9 @@ turns the value. NO closes; SRC, AMP, LFO, FX1 or FX2 close it and open their pa
 - **DEC TRACK** 0-127, the last row: how far a note's pitch sets its DEC fade. 0: every note fades at
   DEC's rate. 127: a note an octave above middle C fades twice as fast, an octave below half as fast.
   About 95 follows a Rhodes. Saved with the Part; not in FILE's setups.
+- **KEY LEVEL** OFF or 0.5-12 dB an octave: the keys above C3 play quieter by this much an octave
+  above it (1.5: C4 -1.5 dB, C5 -3 dB). C3, the notes below it and the trigs are unchanged. LEVEL
+  steps a half dB. Saved with the set (`KEY LEVEL 1.5` in `MULTIWAV.TXT`); `-` with no set loaded.
 
 Velocity comes from a MIDI track's notes through MIDI ROUTING; the panel's keys and the trigs play
 full. The values down to KEYTRACK are saved with the Part.
@@ -217,21 +220,31 @@ first, each a slice of the file's `.ot`.
 | INPUT | A readout: the last note's velocity (after VEL CURVE) and the layer it played. |
 
 A change is saved to `<set>/MULTIWAV.TXT` (LAYERS, BOUNDS, MODE, VELOCITY SPLITS, TRIG LAYER, LEVELS,
-ORDER) when the window closes, and the file loads with the set. A set's presets carry the layer
+ORDER, MUTED, KEY LEVEL) when the window closes, and the file loads with the set. A set's presets carry the layer
 settings too.
 
-**The LAYERS table** (YES on VELOCITY SPLITS or on the top bar's LAYERS): a column per layer, rows
-**VEL** (the velocity the layer starts at), **LVL** (-12 to +12 dB) and **SET** (where it comes from).
-The title shows each incoming note's velocity and lights the layer it played.
+**The LAYERS table** (YES on VELOCITY SPLITS or on the top bar's LAYERS): eight columns, one per
+layer, rows **VEL** (the velocity the layer starts at), **LVL** (-12 to +12 dB) and **SET** (where it
+comes from). A layer the set does not use is an X with empty cells. The title shows each incoming
+note's velocity and lights the layer it played.
 
 - **AUDITION**: the table opens with the cursor on the layer numbers. There every note plays the
   cursor's layer; LEFT / RIGHT step through the layers.
 - **SET** names a layer of a set beside the loaded one: `A3` is set A's third layer. The sets in the
   same folder whose files cover the same notes get letters by name. A layer of the loaded set plays at
-  once (`ORDER` keeps it); a layer of another set is heard once YES builds the mix.
+  once (`ORDER` keeps it); a layer of another set is heard once YES builds the mix. The sets beside
+  the loaded one are read from the card when the cursor first reaches the SET row (the buttons wait
+  meanwhile), and kept while the track holds that set.
+- **Mute**: on the layer numbers LEVEL turned left mutes the cursor's layer (an X; VEL, LVL and SET
+  kept), right brings it back. A muted layer's notes play the nearest layer not muted, the softer
+  first; MODE CYCLE skips it; the last layer playing is not muted. Saved as `MUTED` in `MULTIWAV.TXT`.
 - RIGHT past the last layer adds one, up to 8.
-- **YES: BUILD** writes `<set> MIX` beside the sets and loads it. The sets' files must share one
-  format (rate, bits, channels).
+- **YES: BUILD** writes `<set> MIX` beside the sets and loads it, each layer with its source's loop
+  point. The footer offers it only when the table differs from the loaded set (a layer from another
+  set, or the order changed); YES otherwise says NOTHING TO BUILD. The screen shows BUILDING n/N a
+  note. The sets' files must share one format (rate, bits, channels).
+- A voice keeps its own velocity and layer: LVL turned while a note sounds glides its level there,
+  without a click.
 
 The PERF window and the SET row are due a redesign.
 
